@@ -1,0 +1,13 @@
+{
+  "usage": "bun run adapter init <directory>\nbun run adapter dev <directory> [--channel name] [--packet hex] [--role provider|client]\nbun run adapter build <directory>\n\nAdd --lang en or --lang zh-CN to choose a language.",
+  "directory": "Use 1–48 letters (A–Z, a–z), digits, dots, underscores or hyphens for the directory name",
+  "empty": "Choose an empty directory",
+  "created": "Created {{directory}}\nEdit adapter.json and provider.ts, then run bun run adapter dev \"{{directory}}\"",
+  "id": "Invalid adapter ID",
+  "conflict": "Keep either {{entry}} or {{key}}",
+  "module": "Bundle {{entry}} into a single JavaScript module",
+  "role": "Choose provider or client for --role",
+  "binary": "Run cargo build first or set LOCALL_BIN to the locall executable",
+  "channel": "Choose a UDP channel",
+  "watch": "Save to rerun. Press Ctrl+C to stop."
+}

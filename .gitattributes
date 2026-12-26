@@ -1,0 +1,11 @@
+mobile/android/app/src/main/uniffi/** linguist-generated=true -whitespace
+mobile/ios/App/App/Generated/** linguist-generated=true -whitespace
+mobile/android/gradlew.bat text eol=crlf whitespace=cr-at-eol
+crates/core/migrations/*.sql text eol=lf
+
+# Keep private planning and design drafts out of source snapshots.
+/.agents export-ignore
+/mobile/branding export-ignore
+/docs/plan.md export-ignore
+/docs/experience.md export-ignore
+/docs/tcp-traversal.md export-ignore

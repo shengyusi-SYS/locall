@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#1467E5</color>
+    <color name="colorPrimaryDark">#1054C2</color>
+    <color name="colorAccent">#1467E5</color>
+    <color name="locall_canvas">#EFF5FE</color>
+    <!-- API 24–25 always draw light navigation icons. -->
+    <color name="locall_navigation_bar">#0D1625</color>
+</resources>

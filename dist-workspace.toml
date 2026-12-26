@@ -1,0 +1,35 @@
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+precise-builds = true
+ci = []
+hosting = []
+installers = []
+install-updater = false
+source-tarball = false
+unix-archive = ".tar.gz"
+windows-archive = ".zip"
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+auto-includes = false
+include = [
+  "web/dist",
+  "packaging/start.sh",
+  "packaging/linux",
+  "packaging/macos",
+  "packaging/windows",
+  "packaging/README.txt",
+  "packaging/THIRD-PARTY-NOTICES.txt",
+  "packaging/third-party",
+  "LICENSE-MIT",
+  "LICENSE-APACHE",
+  "Cargo.lock",
+  "bun.lock",
+]

@@ -1,0 +1,10 @@
+CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE services (id TEXT PRIMARY KEY, name TEXT NOT NULL, target TEXT NOT NULL, target_generation INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE devices (peer_id TEXT PRIMARY KEY, name TEXT NOT NULL, pairing_id TEXT NOT NULL, paired_at INTEGER NOT NULL, mutual INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE invitations (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, claimed_by TEXT, pairing_id TEXT, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE pairings (id TEXT PRIMARY KEY, invitation_id TEXT NOT NULL, inviter_id TEXT NOT NULL, invitee_id TEXT NOT NULL, expires_at INTEGER NOT NULL, local_confirmed INTEGER NOT NULL DEFAULT 0, remote_confirmed INTEGER NOT NULL DEFAULT 0, local_committed INTEGER NOT NULL DEFAULT 0, remote_committed INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE grants (peer_id TEXT NOT NULL, service_id TEXT NOT NULL, pairing_id TEXT NOT NULL, target_generation INTEGER NOT NULL, grant_generation INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL, PRIMARY KEY(peer_id, service_id));
+CREATE TABLE entries (id TEXT PRIMARY KEY, peer_id TEXT NOT NULL, service_id TEXT NOT NULL, listen_addr TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE remote_services (peer_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, target_generation INTEGER NOT NULL, available INTEGER NOT NULL, PRIMARY KEY(peer_id,id));
+CREATE TABLE peer_addresses (peer_id TEXT PRIMARY KEY, address TEXT NOT NULL);
+CREATE TABLE manage_admin (id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL, updated_at INTEGER NOT NULL);

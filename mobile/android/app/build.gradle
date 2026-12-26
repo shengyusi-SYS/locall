@@ -1,0 +1,75 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+android {
+    namespace = "fun.eztools.locall"
+    compileSdk = rootProject.ext.compileSdkVersion
+    // Use the same selected NDK as cargo-ndk, including for stripping packaged libs.
+    def rustNdkDirectory = System.getenv('ANDROID_NDK_HOME')
+    if (rustNdkDirectory) {
+        def rustNdkProperties = new Properties()
+        file("$rustNdkDirectory/source.properties").withInputStream {
+            rustNdkProperties.load(it)
+        }
+        ndkPath = rustNdkDirectory
+        ndkVersion = rustNdkProperties.getProperty('Pkg.BaseRevision') ?:
+            rustNdkProperties.getProperty('Pkg.Revision')
+    }
+    defaultConfig {
+        applicationId "fun.eztools.locall"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode providers.environmentVariable('LOCALL_ANDROID_VERSION_CODE').orElse('1').get().toInteger()
+        versionName new groovy.json.JsonSlurper().parse(rootProject.file('../../package.json')).version
+        // Package only ABIs for which this release includes the Rust host.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    buildTypes {
+        configureEach {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    sourceSets {
+        main.java.srcDirs += 'src/main/uniffi'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions {
+        jvmTarget = '21'
+    }
+    packaging {
+        // Compress native libraries for sideloaded APKs. Android extracts them at install time.
+        jniLibs.useLegacyPackaging = true
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.core:core-ktx:$androidxCoreVersion"
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'net.java.dev.jna:jna:5.17.0@aar'
+    implementation project(':capacitor-android')
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'

@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name" translatable="false">Locall</string>
+    <string name="title_activity_main" translatable="false">Locall</string>
+    <string name="package_name" translatable="false">fun.eztools.locall</string>
+    <string name="custom_url_scheme" translatable="false">locall</string>
+    <string name="forwarding_channel">Port forwarding</string>
+    <string name="forwarding_title">Locall forwarding</string>
+    <string name="forwarding_running">Forwarding ports</string>
+    <string name="forwarding_retry">Couldn’t start forwarding. Retrying…</string>
+    <string name="forwarding_starting">Starting forwarding…</string>
+    <string name="forwarding_stop">Stop forwarding</string>
+</resources>

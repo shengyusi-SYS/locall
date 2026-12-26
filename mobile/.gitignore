@@ -1,0 +1,14 @@
+node_modules/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/app/src/main/assets/public/
+ios/App/App/public/
+ios/App/Pods/
+ios/App/build/
+*.xcuserstate
+xcuserdata/
+android/app/src/main/jniLibs/
+android/capacitor-cordova-android-plugins/
+ios/capacitor-cordova-ios-plugins/

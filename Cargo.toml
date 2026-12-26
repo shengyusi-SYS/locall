@@ -1,0 +1,61 @@
+[workspace]
+members = ["crates/core", "crates/manage", "crates/daemon", "crates/mobile", "crates/windows-launcher"]
+default-members = ["crates/daemon"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+locall-core = { path = "crates/core" }
+locall-manage = { path = "crates/manage" }
+anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["macros"] }
+axum-login = "0.18"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+base64 = "0.22"
+backon = "1.7"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+futures-util = { version = "0.3", features = ["sink"] }
+hex = "0.4"
+iroh = { git = "https://github.com/shengyusi-SYS/iroh.git", rev = "b69db9980429b984de084f05939da18210121bea", features = ["unstable-custom-transports", "unstable-address-discovery", "unstable-net-report"] }
+postcard = { version = "1.2", features = ["alloc", "use-std"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "macros", "migrate", "json"] }
+thiserror = "2"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tower-http = { version = "0.6", features = ["fs", "trace", "cors"] }
+tower-sessions = "0.14"
+tower-sessions-sqlx-store = { version = "=0.15.0", features = ["sqlite"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uniffi = { version = "0.31", default-features = false, features = ["tokio"] }
+url = { version = "2", features = ["serde"] }
+utoipa = { version = "5", features = ["axum_extras", "repr"] }
+utoipa-axum = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+whoami = "1.6.1"
+tempfile = "3"
+
+[patch.crates-io]
+noq = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
+noq-proto = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
+noq-udp = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dist]
+inherits = "release"

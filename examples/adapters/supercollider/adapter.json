@@ -1,0 +1,10 @@
+{
+  "api": 1,
+  "id": "supercollider",
+  "name": "SuperCollider",
+  "version": "1.0.0",
+  "base_port": 57110,
+  "channels": [
+    { "key": "osc", "name": "OSC", "protocol": "udp", "priority": "interactive" }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Locall",
+  "start_url": "/",
+  "display": "browser",
+  "icons": [
+    { "src": "/locall-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/locall-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/locall-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

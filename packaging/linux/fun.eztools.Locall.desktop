@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Locall
+Comment=Connect your devices
+Comment[zh_CN]=连接设备，共享本机服务
+Icon=fun.eztools.Locall
+Exec=locall open %u
+Terminal=false
+Categories=Network;
+MimeType=x-scheme-handler/locall;

@@ -1,0 +1,46 @@
+{
+  "name": "locall-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "bun --bun tsc --noEmit",
+    "build": "bun --bun vite build",
+    "preview": "bun --bun vite preview --host 127.0.0.1",
+    "generate:types": "bun --bun openapi-typescript src/api/openapi.json -o src/api/schema.d.ts"
+  },
+  "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "catalog:",
+    "@capacitor/app": "catalog:",
+    "@capacitor/browser": "catalog:",
+    "@capacitor/camera": "catalog:",
+    "@capacitor/core": "catalog:",
+    "@capacitor/share": "catalog:",
+    "@capgo/capacitor-share-target": "catalog:",
+    "@mantine/charts": "9.8.3",
+    "@mantine/core": "9.8.3",
+    "@mantine/form": "9.8.3",
+    "@mantine/hooks": "9.8.3",
+    "@mantine/notifications": "9.8.3",
+    "@tabler/icons-react": "3.55.0",
+    "@tanstack/react-query": "5.108.4",
+    "i18next": "catalog:",
+    "i18next-browser-languagedetector": "8.2.2",
+    "openapi-fetch": "0.17.0",
+    "qr-scanner": "1.4.2",
+    "qrcode.react": "4.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-i18next": "17.1.5",
+    "react-router-dom": "7.18.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "openapi-typescript": "7.13.0",
+    "typescript": "catalog:",
+    "vite": "8.4.1"
+  }
+}

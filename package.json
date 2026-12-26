@@ -1,0 +1,38 @@
+{
+  "name": "locall",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": {
+    "packages": [
+      "web",
+      "mobile"
+    ],
+    "catalog": {
+      "@capacitor-mlkit/barcode-scanning": "8.2.2",
+      "@capacitor/core": "8.6.3",
+      "@capacitor/app": "8.1.2",
+      "@capacitor/camera": "8.2.7",
+      "@capacitor/share": "8.0.3",
+      "@capgo/capacitor-share-target": "8.0.70",
+      "i18next": "26.5.7",
+      "typescript": "5.9.3",
+      "@capacitor/browser": "8.0.5"
+    }
+  },
+  "scripts": {
+    "adapter": "bun scripts/adapter/index.ts",
+    "cloudflare": "bun scripts/cloudflare.ts",
+    "dev": "bun scripts/dev.ts",
+    "locall": "bun scripts/dev.ts --locall",
+    "check": "bun --bun tsc -p tsconfig.scripts.json && bun run --filter locall-web typecheck && bun test web/tests cloudflare scripts/icons.test.ts && cargo fmt --all --check",
+    "build:web": "bun run --filter locall-web build",
+    "generate": "bun scripts/generate.ts",
+    "package": "bun scripts/package.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "i18next": "catalog:",
+    "sharp": "0.34.5",
+    "typescript": "catalog:"
+  }
+}

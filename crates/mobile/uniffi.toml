@@ -1,0 +1,8 @@
+[bindings.kotlin]
+cdylib_name = "locall_mobile"
+android = true
+generate_immutable_records = true
+
+[bindings.swift]
+module_name = "LocallMobile"
+ffi_module_name = "LocallMobileFFI"

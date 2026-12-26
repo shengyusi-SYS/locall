@@ -1,0 +1,16 @@
+{
+  "api": 1,
+  "id": "sunshine",
+  "name": "Sunshine",
+  "version": "1.0.0",
+  "base_port": 47989,
+  "discovery": "_nvstream._tcp.local.",
+  "channels": [
+    { "key": "http", "name": "HTTP", "protocol": "tcp" },
+    { "key": "https", "name": "HTTPS", "protocol": "tcp", "offset": -5 },
+    { "key": "rtsp", "name": "RTSP", "protocol": "tcp", "offset": 21 },
+    { "key": "video", "name": "视频", "protocol": "udp", "offset": 9, "priority": "media" },
+    { "key": "control", "name": "控制", "protocol": "udp", "offset": 10, "priority": "interactive" },
+    { "key": "audio", "name": "音频", "protocol": "udp", "offset": 11 }
+  ]
+}

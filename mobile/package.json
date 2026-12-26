@@ -1,0 +1,30 @@
+{
+  "name": "locall-mobile",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "sync": "cap telemetry off && cap sync",
+    "open": "cap telemetry off && cap open"
+  },
+  "dependencies": {
+    "@capacitor-mlkit/barcode-scanning": "catalog:",
+    "@capacitor/android": "8.6.3",
+    "@capacitor/app": "catalog:",
+    "@capacitor/camera": "catalog:",
+    "@capacitor/core": "catalog:",
+    "@capacitor/ios": "8.6.3",
+    "@capacitor/share": "catalog:",
+    "@capgo/capacitor-share-target": "catalog:",
+    "@capacitor/browser": "catalog:"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.3",
+    "@types/xcode": "3.0.0",
+    "typescript": "catalog:",
+    "xcode": "4.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

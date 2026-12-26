@@ -1,0 +1,1 @@
+ALTER TABLE grants ADD COLUMN path_pin TEXT;

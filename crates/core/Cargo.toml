@@ -1,0 +1,62 @@
+[package]
+name = "locall-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+restricted-adapters = []
+
+[dependencies]
+base64.workspace = true
+backon.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+iroh.workspace = true
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config"] }
+n0-error = "1"
+reqwest = { version = "0.13", default-features = false }
+if-addrs = "0.15"
+socket2 = { version = "0.6", features = ["all"] }
+netwatch = "0.20.3"
+portmapper = "0.20.3"
+netdev = { version = "0.48.1", default-features = false, features = ["gateway"] }
+rquickjs = { version = "0.15", features = ["array-buffer"] }
+n0-watcher = "1"
+noq = { version = "1.7", default-features = false }
+noq-udp = "1.7"
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_repr = "0.1"
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+utoipa.workspace = true
+url.workspace = true
+uuid.workspace = true
+whoami.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+listeners = "0.6.1"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+mdns-sd = "0.20.3"
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+async-dnssd = "0.5.1"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tempfile.workspace = true

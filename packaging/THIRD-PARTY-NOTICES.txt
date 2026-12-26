@@ -1,0 +1,11 @@
+locall is declared MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE.
+
+Dependencies retain their own copyrights and licenses. Cargo.lock and bun.lock
+record the exact dependency versions, including build and development tools.
+The third-party/ directory contains notices generated from the locked Rust
+dependency graph by cargo-about and from the installed WebUI dependency graph
+by license-checker-rseidelsohn. These tools report dependency declarations;
+their output is not a general legal audit or a platform certification.
+
+Rebuild notices with bun run generate notices after changing lockfiles.
+Do not distribute a prepared package without its generated third-party/ files.

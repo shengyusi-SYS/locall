@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  web:
+    if: github.repository == 'shengyusi-SYS/locall' && github.event.created
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run build:web
+      - run: bun run generate notices
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: |
+            web/dist/
+            packaging/third-party/
+          if-no-files-found: error
+
+  desktop:
+    needs: web
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-dist@0.34.0
+      - if: runner.os == 'Linux'
+        run: cargo install --locked cargo-deb --version 3.8.0
+      - if: runner.os == 'Windows'
+        run: choco install innosetup -y --no-progress
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --locked -p locall-core -p locall-manage -p locall-daemon
+      - run: bun run package desktop --target ${{ matrix.target }} --reuse-web
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.target }}
+          path: artifacts/desktop/${{ matrix.target }}/
+          if-no-files-found: error
+
+  android:
+    needs: web
+    runs-on: ubuntu-24.04
+    env:
+      LOCALL_NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v4
+      - run: |
+          sdkmanager --channel=0 --install "platforms;android-36" "build-tools;35.0.0" "ndk;$LOCALL_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$LOCALL_NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: cargo install --locked cargo-ndk --version 4.1.2
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+      - run: bun run package android --release --reuse-web
+        env:
+          LOCALL_ANDROID_VERSION_CODE: ${{ github.run_number }}
+      - name: Sign and verify the APK
+        working-directory: artifacts/android
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias locall --ks-pass env:PASSWORD \
+            --out Locall-android-arm64.apk Locall-android-arm64-unsigned.apk
+          "$tools/apksigner" verify --print-certs Locall-android-arm64.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-android
+          path: artifacts/android/Locall-android-arm64.apk
+          if-no-files-found: error
+
+  ios:
+    needs: web
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+      - run: bun run package ios --reuse-web
+      - run: tar -czf artifacts/ios/locall-ios-unsigned.tar.gz -C artifacts/ios Locall-unsigned.xcarchive
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-unsigned
+          path: artifacts/ios/locall-ios-unsigned.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [desktop, android, ios]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+      - name: Prepare installers, portable archives and checksums
+        run: |
+          mkdir release
+          mv packages/Locall-Setup-*-windows-x64.exe release/Locall-windows-x64.exe
+          mv packages/Locall-*-aarch64-apple-darwin.pkg release/Locall-macos-arm64.pkg
+          mv packages/Locall-*-x86_64-apple-darwin.pkg release/Locall-macos-x64.pkg
+          mv packages/locall_*_amd64.deb release/Locall-linux-x64.deb
+          mv packages/locall_*_arm64.deb release/Locall-linux-arm64.deb
+          mv packages/Locall-android-arm64.apk packages/locall-daemon-*.tar.gz packages/locall-daemon-*.zip release/
+          cd release
+          sha256sum -- * > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Locall $TAG" --generate-notes "${flags[@]}" \
+            --notes '[Installation](https://locall.eztools.fun/en/#start) · [安装说明](https://locall.eztools.fun/#start)' \
+            release/*

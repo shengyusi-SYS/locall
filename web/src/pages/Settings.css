@@ -1,0 +1,60 @@
+.settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.settings .mantine-Tabs-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.settings .mantine-Tabs-tab {
+  min-height: 44px;
+  padding: 8px 12px;
+  color: var(--secondary);
+  white-space: normal;
+  line-height: 1.4;
+}
+.settings .mantine-Tabs-tabLabel { text-align: start; }
+.settings .mantine-Tabs-tab[data-active] { background: var(--accent-muted); color: var(--accent); font-weight: 600; }
+.settings-body { min-width: 0; overflow-wrap: anywhere; }
+.settings-body h2 { font-size: 16px; }
+.settings-body .mantine-Accordion-item { background: transparent; }
+.settings-body .mantine-Accordion-control, .settings-body .mantine-Accordion-content { padding-inline: 0; }
+.settings-body .mantine-Accordion-control { color: var(--ink); }
+.settings-body .mantine-Accordion-control[data-active] { color: var(--accent); }
+.settings-body .mantine-SegmentedControl-label { white-space: normal; line-height: 1.4; padding-inline: 4px; }
+.settings-adapter { display: flex; gap: 12px; align-items: center; min-height: 52px; padding: 8px; margin-inline: -8px; border-radius: 8px; }
+@media (hover: hover) {
+  .settings .mantine-Tabs-tab:not([data-active]):hover, .settings-adapter:hover { background: var(--hover-surface); }
+  .settings-body .mantine-Accordion-control:hover { color: var(--accent); }
+}
+.settings-adapter .row-content { display: grid; gap: 4px; }
+.settings-adapter svg { color: var(--secondary); }
+.settings-pending { margin-top: 24px; padding: 16px; background: var(--surface-muted); border-radius: 10px; scroll-margin-bottom: 16px; }
+.settings-pending-network { flex: 1 1 220px; }
+.network-save .mantine-Button-root { padding-inline: 12px; }
+.tcp-fields { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.tcp-fields > * { min-width: 0; }
+
+@media (min-height: 34em) {
+  .network-save { position: sticky; bottom: var(--safe-bottom); z-index: 2; background: var(--surface); padding-block: 12px; }
+  .settings-body form :is(input, textarea, button) { scroll-margin-bottom: 8rem; }
+}
+@media (max-width: 24em) {
+  .settings .mantine-Tabs-tab { padding-inline: 6px; }
+  .settings .mantine-Tabs-tabSection { display: none; }
+  .settings .mantine-Tabs-tabLabel { text-align: center; }
+  .settings-body .mantine-SegmentedControl-label { font-size: 13px; }
+}
+@media (min-width: 26em) {
+  .tcp-fields { grid-template-columns: minmax(0, 1fr) 104px; }
+}
+@media (min-width: 38em) {
+  .settings .mantine-Tabs-list { grid-template-columns: repeat(4, auto); }
+}
+@media (min-width: 48em) {
+  .settings { grid-template-columns: minmax(184px, 23%) minmax(0, 1fr); }
+  .settings .mantine-Tabs-list { grid-template-columns: minmax(0, 1fr); position: sticky; top: 20px; }
+  .settings .mantine-Tabs-tab { min-height: 48px; }
+  .settings .mantine-Tabs-tab[data-active] { background: var(--surface); }
+  .settings-body { padding: 28px; border-radius: 12px; background: var(--surface); }
+}

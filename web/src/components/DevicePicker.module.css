@@ -1,0 +1,54 @@
+.rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  flex: 1;
+  padding: 4px;
+}
+.rail > * { flex-shrink: 0; }
+.trigger, .option, .item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+.item, .trigger {
+  padding-inline: 12px;
+  font-size: 14px;
+  font-weight: 500;
+  border-radius: var(--mantine-radius-md);
+  min-width: 0;
+}
+.item { color: var(--secondary); }
+.item[aria-pressed=true] { color: var(--accent); background: var(--accent-muted); }
+.item > svg, .trigger > svg, .option > svg { flex-shrink: 0; }
+.indicator { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: var(--accent); }
+.indicator[data-state="connected"] { background: var(--mantine-color-teal-6); }
+.indicator[data-state="degraded"] { background: var(--mantine-color-orange-6); }
+.indicator[data-state="disconnected"] { background: var(--mantine-color-gray-5); }
+.trigger { flex: 1; padding-inline: 0 4px; justify-content: flex-start; max-width: 100%; }
+.trigger:not([data-single]) { margin-inline-start: -8px; padding-inline-start: 8px; }
+.trigger span { font-size: 19px; flex: 0 1 auto; }
+.trigger[data-single] { padding-inline: 12px; background: var(--surface-muted); }
+.trigger[data-single] span { font-size: 14px; }
+.trigger > svg, .option > svg { color: var(--mantine-color-dimmed); }
+.trigger[data-expanded], .option[data-combobox-active] { background: var(--accent-muted); color: var(--accent); }
+.trigger[data-expanded] > svg, .option[data-combobox-active] > svg { color: var(--accent); }
+.option[data-combobox-selected] { background: var(--mantine-color-blue-light-hover); }
+.list {
+  max-height: min(48dvh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+@media (hover: hover) {
+  .trigger:not([data-expanded]):hover, .item[aria-pressed=false]:hover { background: var(--rail); }
+}
+@media (max-width: 61.99em) {
+  .rail { display: none; }
+}
+@media (min-width: 62em) {
+  .trigger:not([data-single]) { display: none; }
+}

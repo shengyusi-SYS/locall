@@ -1,0 +1,2 @@
+ALTER TABLE share_links ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 1 CHECK (max_devices > 0);
+ALTER TABLE share_links ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;

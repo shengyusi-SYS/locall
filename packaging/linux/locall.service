@@ -1,0 +1,14 @@
+[Unit]
+Description=Locall encrypted TCP and UDP forwarding
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/locall run --desktop --web-dir /usr/share/locall/web
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

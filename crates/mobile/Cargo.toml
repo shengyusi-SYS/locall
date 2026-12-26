@@ -1,0 +1,43 @@
+[package]
+name = "locall-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+locall-core.workspace = true
+locall-manage.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uniffi.workspace = true
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+keyring-core = "1.1"
+rand.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0", features = ["protected"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2.0"
+jni = "0.21"
+
+[[bin]]
+name = "locall-bindgen"
+path = "src/bin/locall-bindgen.rs"
+required-features = ["bindgen"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.dist]
+dist = false

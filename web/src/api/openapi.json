@@ -1,0 +1,7488 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "locall management API",
+    "description": "Single-node management. Authenticated routes use a persistent HttpOnly session cookie. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds.",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/adapters": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "list_adapters",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InstalledAdapter"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "install_adapter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdapterPackage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstalledAdapter"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/adapters/fetch": {
+      "post": {
+        "tags": [
+          "adapters"
+        ],
+        "summary": "Preview the JSON only. Installing the reviewed package is a separate request.",
+        "operationId": "fetch_adapter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdapterUrl"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdapterPackage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/adapters/{digest}": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "export_adapter",
+        "parameters": [
+          {
+            "name": "digest",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdapterPackage"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "remove_adapter",
+        "parameters": [
+          {
+            "name": "digest",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/adapters/{digest}/instances": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "adapter_instances",
+        "parameters": [
+          {
+            "name": "digest",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceInstance"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "tags": [],
+        "operationId": "devices",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{peer_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "delete_device",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_device",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/devices/{peer_id}/addresses": {
+      "put": {
+        "tags": [],
+        "operationId": "set_device_addresses",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics": {
+      "get": {
+        "tags": [],
+        "operationId": "diagnostics",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnostics"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/export": {
+      "get": {
+        "tags": [],
+        "operationId": "export_diagnostics",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnostics"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/entries": {
+      "get": {
+        "tags": [],
+        "operationId": "entries",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EntryView"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "create_entry",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UseService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsedServiceView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/entries/available-port": {
+      "get": {
+        "tags": [],
+        "operationId": "available_entry_port",
+        "parameters": [
+          {
+            "name": "protocol",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Protocol"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AvailablePort"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/entries/{entry_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "delete_entry",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_entry",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEntry"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/entries/{entry_id}/connect": {
+      "post": {
+        "tags": [],
+        "operationId": "connect_entry",
+        "parameters": [
+          {
+            "name": "entry_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/host/stop": {
+      "post": {
+        "tags": [],
+        "operationId": "stop_host",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hosting": {
+      "get": {
+        "tags": [],
+        "operationId": "hosting",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostingState"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_hosting",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostingState"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/invitations": {
+      "post": {
+        "tags": [],
+        "operationId": "create_invitation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InvitationRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedInvitation"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/invitations/{invitation_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "revoke_invitation",
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/links": {
+      "get": {
+        "tags": [],
+        "operationId": "links",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkReport"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/check/{peer_id}": {
+      "post": {
+        "tags": [],
+        "operationId": "check_link",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkCheck"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/history": {
+      "get": {
+        "tags": [],
+        "operationId": "link_history",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "service_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ServiceDirection"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/paths": {
+      "get": {
+        "tags": [],
+        "operationId": "service_paths",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServicePaths"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/paths/{session}": {
+      "post": {
+        "tags": [],
+        "operationId": "path_action",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PathAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/relays/{host}/probe": {
+      "post": {
+        "tags": [],
+        "operationId": "probe_relay",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayProbe"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/links/reprobe": {
+      "post": {
+        "tags": [],
+        "operationId": "reprobe_links",
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/listening-ports": {
+      "get": {
+        "tags": [],
+        "operationId": "listening_ports",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Protocol"
+                    }
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/measurements": {
+      "get": {
+        "tags": [
+          "measurements"
+        ],
+        "operationId": "measurement_summary",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "service_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ServiceDirection"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeasurementSummary"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "measurements"
+        ],
+        "operationId": "start_measurement",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeasurementRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeasurementStarted"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/measurements/{id}": {
+      "get": {
+        "tags": [
+          "measurements"
+        ],
+        "operationId": "measurement_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeasurementStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "measurements"
+        ],
+        "operationId": "cancel_measurement",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/node": {
+      "get": {
+        "tags": [],
+        "operationId": "node",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [],
+        "operationId": "openapi_document",
+        "responses": {
+          "200": {
+            "description": "Generated OpenAPI document"
+          }
+        }
+      }
+    },
+    "/api/v1/pairings": {
+      "get": {
+        "tags": [],
+        "operationId": "pairings",
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "pending",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Pairing"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "begin_pairing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pairing"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pairings/window": {
+      "get": {
+        "tags": [],
+        "operationId": "pairing_window",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingWindow"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "open_pairing_window",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingWindow"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "close_pairing_window",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairingWindow"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pairings/{pairing_id}": {
+      "get": {
+        "tags": [],
+        "operationId": "pairing",
+        "parameters": [
+          {
+            "name": "pairing_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pairing"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "cancel_pairing",
+        "parameters": [
+          {
+            "name": "pairing_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/pairings/{pairing_id}/confirm": {
+      "post": {
+        "tags": [],
+        "operationId": "confirm_pairing",
+        "parameters": [
+          {
+            "name": "pairing_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pairing"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/password": {
+      "put": {
+        "tags": [],
+        "operationId": "change_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/programs": {
+      "get": {
+        "tags": [],
+        "operationId": "programs",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ListeningProgramView"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/remote-services": {
+      "get": {
+        "tags": [],
+        "operationId": "remote_services",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RemoteService"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/remote-services/{peer_id}/{service_id}/script": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "client_script",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientScript"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "adapters"
+        ],
+        "operationId": "approve_client_script",
+        "parameters": [
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientScript"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/runtime/restart": {
+      "post": {
+        "tags": [],
+        "operationId": "restart",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runtime/start": {
+      "post": {
+        "tags": [],
+        "operationId": "start",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runtime/stop": {
+      "post": {
+        "tags": [],
+        "operationId": "stop",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/service-icons": {
+      "get": {
+        "tags": [],
+        "operationId": "service_icons",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services": {
+      "get": {
+        "tags": [],
+        "operationId": "services",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProvidedService"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "create_service",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Service"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "delete_service",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_service",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Service"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}/grants": {
+      "get": {
+        "tags": [],
+        "operationId": "grants",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Grant"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}/grants/{peer_id}": {
+      "put": {
+        "tags": [],
+        "operationId": "grant",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grant"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "revoke",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}/preview": {
+      "post": {
+        "tags": [],
+        "operationId": "preview_service",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServicePreview"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}/program-targets": {
+      "get": {
+        "tags": [],
+        "operationId": "program_targets",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [],
+        "operationId": "map_program_targets",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MapProgramTargets"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/services/{service_id}/transport": {
+      "get": {
+        "tags": [],
+        "operationId": "service_transport",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceTransport"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_service_transport",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateServiceTuning"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceTransport"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/session": {
+      "get": {
+        "tags": [],
+        "operationId": "session_status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Credentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/session/local": {
+      "post": {
+        "tags": [],
+        "operationId": "local_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "tags": [],
+        "operationId": "settings",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "update_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/interfaces": {
+      "get": {
+        "tags": [],
+        "operationId": "network_interfaces",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkInterfaces"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup": {
+      "get": {
+        "tags": [],
+        "operationId": "setup_status",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupStatus"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "setup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/share-links": {
+      "get": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ShareLink"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateShareLink"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedShareLink"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/share-links/claim": {
+      "post": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsedServiceView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/share-links/preview": {
+      "post": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharePreview"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareOffer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/share-links/{link_id}": {
+      "delete": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "end",
+        "parameters": [
+          {
+            "name": "link_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/share-links/{link_id}/claims/{peer_id}": {
+      "delete": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "revoke_claim",
+        "parameters": [
+          {
+            "name": "link_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/v1/share-links/{link_id}/close": {
+      "post": {
+        "tags": [
+          "share_links"
+        ],
+        "operationId": "close",
+        "parameters": [
+          {
+            "name": "link_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AdapterBinding": {
+        "type": "object",
+        "description": "Saved by the provider. Upgrading an installed package never mutates a binding.",
+        "required": [
+          "digest",
+          "base_port"
+        ],
+        "properties": {
+          "base_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "digest": {
+            "type": "string"
+          }
+        }
+      },
+      "AdapterPackage": {
+        "type": "object",
+        "required": [
+          "api",
+          "id",
+          "name",
+          "version",
+          "base_port",
+          "channels"
+        ],
+        "properties": {
+          "api": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "base_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          },
+          "client_script": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "discovery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_script": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AdapterUrl": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "AdaptivePath": {
+        "type": "object",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/PathDecisionReason"
+          }
+        }
+      },
+      "AddressProbes": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "urls",
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "custom"
+                ]
+              },
+              "urls": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "disabled"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "UDP address discovery is independent of the relays allowed to carry data."
+      },
+      "AvailablePort": {
+        "type": "object",
+        "required": [
+          "port"
+        ],
+        "properties": {
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Channel": {
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "protocol"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/Priority"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "reliable": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ClientScript": {
+        "type": "object",
+        "required": [
+          "digest",
+          "source"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "Congestion": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "cubic",
+          "bbr3",
+          "brutal"
+        ]
+      },
+      "ConnectionPath": {
+        "type": "string",
+        "enum": [
+          "direct",
+          "relay",
+          "tcp"
+        ]
+      },
+      "CoreError": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateService": {
+        "type": "object",
+        "required": [
+          "name",
+          "rule"
+        ],
+        "properties": {
+          "link_mode": {
+            "$ref": "#/components/schemas/LinkMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/Parallelism"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ServiceRule"
+          }
+        }
+      },
+      "CreateShareLink": {
+        "type": "object",
+        "required": [
+          "service_id",
+          "target_generation"
+        ],
+        "properties": {
+          "duration": {
+            "$ref": "#/components/schemas/ShareDuration"
+          },
+          "lan": {
+            "type": "boolean"
+          },
+          "max_devices": {
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "minimum": 1
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "target_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CreatedInvitation": {
+        "type": "object",
+        "required": [
+          "id",
+          "text",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "CreatedShareLink": {
+        "type": "object",
+        "required": [
+          "link",
+          "text"
+        ],
+        "properties": {
+          "link": {
+            "$ref": "#/components/schemas/ShareLink"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "Credentials": {
+        "type": "object",
+        "required": [
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "DatagramStats": {
+        "type": "object",
+        "required": [
+          "sent_packets",
+          "received_packets",
+          "local_drops",
+          "discarded_frames",
+          "fragmented_packets",
+          "reassembly_timeouts",
+          "payload_limit"
+        ],
+        "properties": {
+          "discarded_frames": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fragmented_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "local_drops": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "packets_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "payload_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reassembly_timeouts": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "received_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sent_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Device": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "guest",
+          "fixed_addresses",
+          "name",
+          "reported_name",
+          "pairing_id",
+          "paired_at"
+        ],
+        "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fixed_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "guest": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string",
+            "description": "The local display name: alias when present, otherwise the reported name."
+          },
+          "paired_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "reported_name": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceLabel": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticEndpoint": {
+        "type": "object",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EndpointState"
+          }
+        }
+      },
+      "DiagnosticEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "peer_id",
+          "service_id",
+          "protocol",
+          "endpoint_id",
+          "listen_addr",
+          "enabled",
+          "status",
+          "access"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/EntryAccess"
+          },
+          "adapter_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "link_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LinkMode"
+              }
+            ]
+          },
+          "listen_addr": {
+            "type": "string"
+          },
+          "parallel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Parallelism"
+              }
+            ]
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "service_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/EntryStatus"
+          },
+          "target_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EndpointState"
+              }
+            ]
+          }
+        }
+      },
+      "DiagnosticNode": {
+        "type": "object",
+        "required": [
+          "name",
+          "runtime",
+          "active_flows",
+          "connections",
+          "service_connections"
+        ],
+        "properties": {
+          "active_flows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "connections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeerConnection"
+            }
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/RuntimeState"
+          },
+          "service_connections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceConnection"
+            }
+          }
+        }
+      },
+      "DiagnosticService": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "link_mode",
+          "parallel",
+          "endpoints"
+        ],
+        "properties": {
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticEndpoint"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServiceKind"
+          },
+          "link_mode": {
+            "$ref": "#/components/schemas/LinkMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/Parallelism"
+          }
+        }
+      },
+      "Diagnostics": {
+        "type": "object",
+        "required": [
+          "node",
+          "devices",
+          "services",
+          "entries"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceLabel"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticEntry"
+            }
+          },
+          "node": {
+            "$ref": "#/components/schemas/DiagnosticNode"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticService"
+            }
+          }
+        }
+      },
+      "DirectoryAttempt": {
+        "type": "object",
+        "required": [
+          "at",
+          "duration_ms",
+          "consecutive_failures"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "duration_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "retry_in_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Set only for devices scheduled to retry. Zero means due or already trying.",
+            "minimum": 0
+          }
+        }
+      },
+      "DiscoveryCheck": {
+        "type": "object",
+        "required": [
+          "sources",
+          "enabled",
+          "timed_out",
+          "failures",
+          "missing",
+          "records",
+          "relay_hosts",
+          "has_direct_hints"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "has_direct_hints": {
+            "type": "boolean"
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "records": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "relay_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiscoverySource"
+            }
+          },
+          "timed_out": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DiscoverySource": {
+        "type": "object",
+        "required": [
+          "kind",
+          "host",
+          "result"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StationKind"
+          },
+          "result": {
+            "$ref": "#/components/schemas/StationResult"
+          }
+        }
+      },
+      "Egress": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "system"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "prefer_physical"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "interface_id",
+              "mode"
+            ],
+            "properties": {
+              "interface_id": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "interface"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "EndpointInput": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "target": {
+            "type": "string"
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "EndpointState": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "waiting",
+          "needs_mapping"
+        ]
+      },
+      "Entry": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "discovered",
+          "id",
+          "peer_id",
+          "service_id",
+          "endpoint_id",
+          "listen_addr",
+          "enabled",
+          "status"
+        ],
+        "properties": {
+          "discovered": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "listen_addr": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EntryStatus"
+          }
+        }
+      },
+      "EntryAccess": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "paused",
+          "stopped",
+          "port_in_use",
+          "group_conflict",
+          "approval_required",
+          "adapter_unsupported",
+          "blocked",
+          "pairing_required",
+          "revoked",
+          "needs_mapping",
+          "waiting_for_target",
+          "reconnecting",
+          "disconnected",
+          "udp_unavailable",
+          "tcp_unavailable",
+          "relay_unavailable",
+          "grant_required",
+          "target_unavailable"
+        ]
+      },
+      "EntryPort": {
+        "type": "object",
+        "required": [
+          "endpoint_id",
+          "port"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "EntryStatus": {
+        "type": "string",
+        "enum": [
+          "stopped",
+          "listening",
+          "blocked"
+        ]
+      },
+      "EntryView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Entry"
+          },
+          {
+            "type": "object",
+            "required": [
+              "access",
+              "primary"
+            ],
+            "properties": {
+              "access": {
+                "$ref": "#/components/schemas/EntryAccess"
+              },
+              "adapter_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "link_mode": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LinkMode"
+                  }
+                ]
+              },
+              "parallel": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Parallelism"
+                  }
+                ]
+              },
+              "peer_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "primary": {
+                "type": "boolean"
+              },
+              "service_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_state": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/EndpointState"
+                  }
+                ]
+              },
+              "web_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "FixedAddressCheck": {
+        "type": "object",
+        "required": [
+          "address",
+          "resolved",
+          "state"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/FixedAddressState"
+          }
+        }
+      },
+      "FixedAddressState": {
+        "type": "string",
+        "enum": [
+          "unresolved",
+          "unreachable",
+          "reachable",
+          "identity_mismatch",
+          "verified"
+        ]
+      },
+      "Grant": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "service_id",
+          "pairing_id",
+          "target_generation",
+          "grant_generation",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "grant_generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "share_link_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "GrantRequest": {
+        "type": "object",
+        "required": [
+          "pairing_id",
+          "target_generation"
+        ],
+        "properties": {
+          "pairing_id": {
+            "type": "string"
+          },
+          "target_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "HostingRequest": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "HostingState": {
+        "type": "object",
+        "required": [
+          "supported",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supported": {
+            "type": "boolean"
+          }
+        }
+      },
+      "InstalledAdapter": {
+        "type": "object",
+        "required": [
+          "digest",
+          "id",
+          "name",
+          "version",
+          "base_port",
+          "channels",
+          "provider_script",
+          "client_script",
+          "builtin",
+          "services"
+        ],
+        "properties": {
+          "base_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "builtin": {
+            "type": "boolean"
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          },
+          "client_script": {
+            "type": "boolean"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "discovery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_script": {
+            "type": "boolean"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "Interface": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "addresses"
+        ],
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InterfaceKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "InterfaceKind": {
+        "type": "string",
+        "enum": [
+          "ethernet",
+          "wifi",
+          "cellular",
+          "virtual",
+          "unknown"
+        ]
+      },
+      "InvitationRequest": {
+        "type": "object",
+        "properties": {
+          "lan": {
+            "type": "boolean"
+          }
+        }
+      },
+      "LanDiscovery": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/LanDiscoveryStatus"
+          }
+        }
+      },
+      "LanDiscoveryStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "disabled",
+          "unavailable"
+        ]
+      },
+      "LinkCheck": {
+        "type": "object",
+        "required": [
+          "fixed_addresses",
+          "proxy",
+          "at",
+          "directory_ms",
+          "local",
+          "remote",
+          "lan_addresses",
+          "history_addresses"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "directory_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "directory_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "fixed_addresses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FixedAddressCheck"
+            }
+          },
+          "history_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lan_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "local": {
+            "$ref": "#/components/schemas/DiscoveryCheck"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/ProxyCheck",
+            "description": "TCP reachability of the configured proxy, independent of HTTP success."
+          },
+          "remote": {
+            "$ref": "#/components/schemas/DiscoveryCheck"
+          }
+        }
+      },
+      "LinkEnd": {
+        "type": "string",
+        "description": "End of the previously selected path or of the connection carrying it.",
+        "enum": [
+          "idle",
+          "path_timeout",
+          "network_change",
+          "peer_retired",
+          "path_retired",
+          "connection_timeout",
+          "peer_closed",
+          "connection_closed"
+        ]
+      },
+      "LinkHistory": {
+        "type": "object",
+        "required": [
+          "open_paths",
+          "tcp_carrier",
+          "now",
+          "samples"
+        ],
+        "properties": {
+          "now": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Server time so a remote dashboard need not share the node's clock."
+          },
+          "open_paths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenPath"
+            }
+          },
+          "routing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceRouting"
+              }
+            ]
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LinkSample"
+            }
+          },
+          "tcp_attempt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TcpAttempt",
+                "description": "Latest carrier attempt, including the requested service's own validation result.\nSelection is reported separately on open_paths."
+              }
+            ]
+          },
+          "tcp_carrier": {
+            "$ref": "#/components/schemas/TcpCarrierState"
+          }
+        }
+      },
+      "LinkMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "udp",
+          "tcp",
+          "relay"
+        ]
+      },
+      "LinkReport": {
+        "type": "object",
+        "required": [
+          "udp_listen_addresses",
+          "tcp_listen_addresses",
+          "now",
+          "stations",
+          "relay_changes",
+          "started_at",
+          "infrastructure_mode",
+          "relays",
+          "discovery_hosts",
+          "probes_enabled",
+          "mapped_v4",
+          "mapped_v6",
+          "lan"
+        ],
+        "properties": {
+          "discovery_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "infrastructure_mode": {
+            "type": "string"
+          },
+          "lan": {
+            "$ref": "#/components/schemas/LanDiscovery"
+          },
+          "mapped_v4": {
+            "type": "boolean"
+          },
+          "mapped_v6": {
+            "type": "boolean"
+          },
+          "mapping_varies": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "now": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "probes_enabled": {
+            "type": "boolean"
+          },
+          "proxy_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relay_changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelayChange"
+            }
+          },
+          "relays": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelayObservation"
+            }
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Station"
+            }
+          },
+          "tcp_listen_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tcp_listen_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "udp_listen_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "LinkSample": {
+        "type": "object",
+        "required": [
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "decision_reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PathDecisionReason"
+              }
+            ]
+          },
+          "ended": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LinkEnd",
+                "description": "A replacement path may already be carrying the same streams."
+              }
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "lost_packets": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "path_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceTrafficRate"
+              }
+            ]
+          },
+          "route": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LivePath"
+              }
+            ]
+          },
+          "sent_packets": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Deltas are absent at the first observation and across gaps or path changes.",
+            "minimum": 0
+          }
+        }
+      },
+      "ListeningProgram": {
+        "type": "object",
+        "required": [
+          "pid",
+          "name",
+          "executable",
+          "arguments",
+          "ports"
+        ],
+        "properties": {
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executable": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "ListeningProgramView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ListeningProgram"
+          },
+          {
+            "type": "object",
+            "required": [
+              "selector"
+            ],
+            "properties": {
+              "icon": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "selector": {
+                "$ref": "#/components/schemas/ProgramSelector"
+              }
+            }
+          }
+        ]
+      },
+      "LivePath": {
+        "type": "object",
+        "required": [
+          "path",
+          "rtt_ms"
+        ],
+        "properties": {
+          "ip_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "$ref": "#/components/schemas/ConnectionPath"
+          },
+          "relay_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rtt_ms": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "LocalEgress": {
+        "type": "object",
+        "required": [
+          "kind",
+          "on_lan"
+        ],
+        "properties": {
+          "fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interface_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InterfaceKind"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_lan": {
+            "type": "boolean",
+            "description": "A direct socket whose local and remote addresses share the exit's subnet."
+          }
+        }
+      },
+      "LocalSessionRequest": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "MapProgramTargets": {
+        "type": "object",
+        "required": [
+          "mappings"
+        ],
+        "properties": {
+          "mappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgramTargetMapping"
+            }
+          }
+        }
+      },
+      "MeasuredBandwidth": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SendProfile"
+          },
+          {
+            "type": "object",
+            "required": [
+              "active_paths",
+              "path",
+              "bytes",
+              "duration_ms",
+              "bits_per_second"
+            ],
+            "properties": {
+              "active_paths": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "bits_per_second": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "bytes": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "duration_ms": {
+                "type": "number",
+                "format": "double"
+              },
+              "loaded_latency_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "format": "double"
+              },
+              "path": {
+                "$ref": "#/components/schemas/ConnectionPath"
+              }
+            }
+          }
+        ]
+      },
+      "MeasurementMode": {
+        "type": "string",
+        "enum": [
+          "quick",
+          "sustained"
+        ]
+      },
+      "MeasurementPhase": {
+        "type": "string",
+        "enum": [
+          "connecting",
+          "latency",
+          "upload",
+          "download"
+        ]
+      },
+      "MeasurementRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MeasurementTarget"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/MeasurementMode"
+              }
+            }
+          }
+        ]
+      },
+      "MeasurementResult": {
+        "type": "object",
+        "required": [
+          "started_at",
+          "result"
+        ],
+        "properties": {
+          "previous": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceMeasurement"
+              }
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/ServiceMeasurement"
+          },
+          "started_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "MeasurementStarted": {
+        "type": "object",
+        "required": [
+          "id",
+          "mode"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MeasurementMode"
+          }
+        }
+      },
+      "MeasurementStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "phase",
+              "state"
+            ],
+            "properties": {
+              "phase": {
+                "$ref": "#/components/schemas/MeasurementPhase"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "running"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "result",
+              "state"
+            ],
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ServiceMeasurement"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "complete"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "error",
+              "state"
+            ],
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/CoreError"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "cancelled"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "MeasurementSummary": {
+        "type": "object",
+        "required": [
+          "busy"
+        ],
+        "properties": {
+          "active": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeasurementStarted"
+              }
+            ]
+          },
+          "busy": {
+            "type": "boolean"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MeasurementResult"
+              }
+            ]
+          }
+        }
+      },
+      "MeasurementTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "entry_id",
+              "kind"
+            ],
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "entry"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "service_id",
+              "peer_id",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "shared_service"
+                ]
+              },
+              "peer_id": {
+                "type": "string"
+              },
+              "service_id": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "NearbyPeer": {
+        "type": "object",
+        "required": [
+          "peer_id"
+        ],
+        "properties": {
+          "peer_id": {
+            "type": "string"
+          }
+        }
+      },
+      "NetworkInterfaces": {
+        "type": "object",
+        "required": [
+          "supported_modes",
+          "scope",
+          "interfaces"
+        ],
+        "properties": {
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Interface"
+            }
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supported_modes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "NetworkSetting": {
+        "type": "string",
+        "enum": [
+          "egress",
+          "infrastructure",
+          "direct_port",
+          "tcp",
+          "transport"
+        ]
+      },
+      "NetworkStatus": {
+        "type": "object",
+        "required": [
+          "network_pending"
+        ],
+        "properties": {
+          "active_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Egress"
+              }
+            ]
+          },
+          "active_transport": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TransportSettings"
+              }
+            ]
+          },
+          "network_pending": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NetworkSetting"
+            }
+          }
+        }
+      },
+      "NodeView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/NetworkStatus"
+          },
+          {
+            "type": "object",
+            "required": [
+              "device_id",
+              "name",
+              "runtime",
+              "active_flows",
+              "program_rules",
+              "service_connections"
+            ],
+            "properties": {
+              "active_flows": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "connections": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PeerConnection"
+                }
+              },
+              "device_id": {
+                "type": "string"
+              },
+              "last_error": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CoreError"
+                  }
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "program_rules": {
+                "type": "boolean"
+              },
+              "runtime": {
+                "$ref": "#/components/schemas/RuntimeState"
+              },
+              "service_connections": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "OpenPath": {
+        "type": "object",
+        "required": [
+          "id",
+          "route",
+          "selected",
+          "selectable",
+          "sent_packets",
+          "lost_packets"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "QUIC path IDs are shared by the two ends of one connection."
+          },
+          "lost_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "route": {
+            "$ref": "#/components/schemas/LivePath"
+          },
+          "selectable": {
+            "type": "boolean"
+          },
+          "selected": {
+            "type": "boolean",
+            "description": "The service policy can select a different path from the QUIC default."
+          },
+          "sent_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "udp_client_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Client socket port as observed here. NAT may translate it at the peer.",
+            "minimum": 0
+          }
+        }
+      },
+      "Pairing": {
+        "type": "object",
+        "required": [
+          "id",
+          "invitation_id",
+          "inviter_id",
+          "invitee_id",
+          "peer_id",
+          "code",
+          "expires_at",
+          "local_confirmed",
+          "remote_confirmed",
+          "local_committed",
+          "remote_committed",
+          "state"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "invitation_id": {
+            "type": "string"
+          },
+          "invitee_id": {
+            "type": "string"
+          },
+          "inviter_id": {
+            "type": "string"
+          },
+          "local_committed": {
+            "type": "boolean"
+          },
+          "local_confirmed": {
+            "type": "boolean"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "peer_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_committed": {
+            "type": "boolean"
+          },
+          "remote_confirmed": {
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PairingState"
+          }
+        }
+      },
+      "PairingRequest": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invitation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nearby_peer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PairingState": {
+        "type": "string",
+        "enum": [
+          "waiting_confirmation",
+          "waiting_peer",
+          "completed",
+          "cancelled",
+          "expired"
+        ]
+      },
+      "PairingWindow": {
+        "type": "object",
+        "required": [
+          "nearby",
+          "lan"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "lan": {
+            "$ref": "#/components/schemas/LanDiscovery"
+          },
+          "nearby": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NearbyPeer"
+            }
+          },
+          "pairing_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Parallelism": {
+        "type": "integer",
+        "description": "Maximum number of direct port pairs for one service connection.",
+        "enum": [
+          1,
+          2,
+          4
+        ]
+      },
+      "PasswordRequest": {
+        "type": "object",
+        "required": [
+          "new_password"
+        ],
+        "properties": {
+          "current_password": {
+            "type": "string"
+          },
+          "new_password": {
+            "type": "string"
+          }
+        }
+      },
+      "PathAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "strategy",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "prefer"
+                ]
+              },
+              "strategy": {
+                "$ref": "#/components/schemas/PathStrategy"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "path_id",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "probe"
+                ]
+              },
+              "path_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_relay"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_tcp"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_udp6"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_udp_new"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_udp4"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_tcp6"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "try_tcp4"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "path_id",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "select"
+                ]
+              },
+              "path_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "path_id",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "pin"
+                ]
+              },
+              "path_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "optimize"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "PathDecisionReason": {
+        "type": "string",
+        "enum": [
+          "required",
+          "temporary",
+          "pinned",
+          "fallback",
+          "direct",
+          "relay",
+          "latency",
+          "bandwidth",
+          "quality",
+          "trial",
+          "delivery",
+          "restored"
+        ]
+      },
+      "PathPreference": {
+        "type": "object",
+        "required": [
+          "strategy"
+        ],
+        "properties": {
+          "adaptive": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdaptivePath",
+                "description": "A coordinated automatic choice, valid only for this session."
+              }
+            ]
+          },
+          "pinned": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PathTarget"
+              }
+            ]
+          },
+          "pinned_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/PathStrategy"
+          },
+          "temporary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PathProbe": {
+        "type": "object",
+        "required": [
+          "path_id"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "path_id": {
+            "type": "string"
+          },
+          "rtt_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "PathResult": {
+        "type": "object",
+        "required": [
+          "probes",
+          "waiting_for_traffic"
+        ],
+        "properties": {
+          "probes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PathProbe"
+            }
+          },
+          "selected": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "waiting_for_traffic": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PathStrategy": {
+        "type": "string",
+        "enum": [
+          "direct",
+          "tcp",
+          "relay",
+          "latency",
+          "bandwidth"
+        ]
+      },
+      "PathTarget": {
+        "type": "object",
+        "description": "Stable part of a path. QUIC IDs and NAT ports are scoped to a connection.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "ip_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "path": {
+            "$ref": "#/components/schemas/ConnectionPath"
+          },
+          "relay_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PeerConnection": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "state",
+          "directory_ready"
+        ],
+        "properties": {
+          "control": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LivePath",
+                "description": "Selected control path. A service may use a different path."
+              }
+            ]
+          },
+          "directory_attempt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DirectoryAttempt"
+              }
+            ]
+          },
+          "directory_ready": {
+            "type": "boolean"
+          },
+          "idle_released_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "last_seen_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PeerConnectionState"
+          }
+        }
+      },
+      "PeerConnectionState": {
+        "type": "string",
+        "enum": [
+          "disconnected",
+          "connecting",
+          "connected",
+          "degraded",
+          "reconnecting"
+        ]
+      },
+      "PortConflict": {
+        "type": "object",
+        "required": [
+          "endpoint_id",
+          "port",
+          "suggested_port"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "suggested_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Priority": {
+        "type": "string",
+        "enum": [
+          "interactive",
+          "normal",
+          "media"
+        ]
+      },
+      "ProgramSelector": {
+        "type": "object",
+        "required": [
+          "executable"
+        ],
+        "properties": {
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executable": {
+            "type": "string"
+          }
+        }
+      },
+      "ProgramTargetMapping": {
+        "type": "object",
+        "required": [
+          "endpoint_id",
+          "target"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        }
+      },
+      "Protocol": {
+        "type": "string",
+        "enum": [
+          "tcp",
+          "udp"
+        ]
+      },
+      "ProvidedService": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Service"
+          },
+          {
+            "type": "object",
+            "required": [
+              "shared_with"
+            ],
+            "properties": {
+              "shared_with": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ServiceUser"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "ProxyCheck": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "reachable",
+          "refused",
+          "timed_out",
+          "unavailable"
+        ]
+      },
+      "RelayChange": {
+        "type": "object",
+        "required": [
+          "at",
+          "connected"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "connected": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "RelayHealth": {
+        "type": "string",
+        "enum": [
+          "candidate",
+          "connecting",
+          "connected",
+          "unreachable",
+          "denied",
+          "incompatible"
+        ]
+      },
+      "RelayObservation": {
+        "type": "object",
+        "required": [
+          "host",
+          "health"
+        ],
+        "properties": {
+          "health": {
+            "$ref": "#/components/schemas/RelayHealth"
+          },
+          "host": {
+            "type": "string",
+            "description": "Host and optional port only, without credentials, path or query."
+          },
+          "latency_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          }
+        }
+      },
+      "RelayProbe": {
+        "type": "object",
+        "required": [
+          "host",
+          "status"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "rtt_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StationStatus"
+          }
+        }
+      },
+      "RemoteAdapter": {
+        "type": "object",
+        "description": "Only the public data needed for access goes into a peer's service directory.",
+        "required": [
+          "id",
+          "digest"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "client_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "type": "string"
+          },
+          "discovery": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteEndpoint": {
+        "type": "object",
+        "required": [
+          "id",
+          "port",
+          "state"
+        ],
+        "properties": {
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EndpointState"
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RemoteService": {
+        "type": "object",
+        "required": [
+          "link_mode",
+          "parallel",
+          "peer_id",
+          "id",
+          "name",
+          "endpoints",
+          "target_generation",
+          "available"
+        ],
+        "properties": {
+          "adapter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RemoteAdapter"
+              }
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemoteEndpoint"
+            }
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "link_mode": {
+            "$ref": "#/components/schemas/LinkMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/Parallelism"
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "target_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RuntimeState": {
+        "type": "string",
+        "enum": [
+          "stopped",
+          "starting",
+          "running",
+          "stopping",
+          "failed"
+        ]
+      },
+      "SendProfile": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "congestion"
+            ],
+            "properties": {
+              "congestion": {
+                "type": "string",
+                "enum": [
+                  "cubic"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "congestion"
+            ],
+            "properties": {
+              "congestion": {
+                "type": "string",
+                "enum": [
+                  "bbr3"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "target_mbps",
+              "loss_compensation",
+              "congestion"
+            ],
+            "properties": {
+              "congestion": {
+                "type": "string",
+                "enum": [
+                  "brutal"
+                ]
+              },
+              "loss_compensation": {
+                "type": "boolean"
+              },
+              "target_mbps": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "Effective sender settings for a single QUIC path."
+      },
+      "Service": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "endpoints",
+          "rule_revision",
+          "target_generation",
+          "link_mode",
+          "parallel"
+        ],
+        "properties": {
+          "adapter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdapterBinding"
+              }
+            ]
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceEndpoint"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ServiceKind"
+          },
+          "link_mode": {
+            "$ref": "#/components/schemas/LinkMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/Parallelism"
+          },
+          "program": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProgramSelector"
+              }
+            ]
+          },
+          "rule_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision of the editable rule, independent of grants and live program ports."
+          },
+          "target_generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ServiceAttempt": {
+        "type": "object",
+        "required": [
+          "at",
+          "endpoint_id"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          }
+        }
+      },
+      "ServiceConnection": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "service_id",
+          "direction",
+          "state",
+          "active_flows",
+          "traffic"
+        ],
+        "properties": {
+          "active_flows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "datagrams": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DatagramStats"
+              }
+            ]
+          },
+          "direction": {
+            "$ref": "#/components/schemas/ServiceDirection"
+          },
+          "idle_released_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "last_attempt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceAttempt"
+              }
+            ]
+          },
+          "link_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LinkMode"
+              }
+            ]
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "path": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConnectionPath"
+              }
+            ]
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "quality": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceLinkQuality"
+              }
+            ]
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ServiceConnectionState"
+          },
+          "traffic": {
+            "$ref": "#/components/schemas/ServiceTraffic"
+          }
+        }
+      },
+      "ServiceConnectionState": {
+        "type": "string",
+        "enum": [
+          "disconnected",
+          "connecting",
+          "connected"
+        ]
+      },
+      "ServiceDirection": {
+        "type": "string",
+        "enum": [
+          "incoming",
+          "outgoing"
+        ]
+      },
+      "ServiceEndpoint": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "id",
+          "target",
+          "state"
+        ],
+        "properties": {
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/Protocol"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EndpointState"
+          },
+          "target": {
+            "type": "string"
+          },
+          "web_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ServiceInstance": {
+        "type": "object",
+        "required": [
+          "name",
+          "port"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ServiceKind": {
+        "type": "string",
+        "enum": [
+          "port",
+          "service",
+          "program"
+        ]
+      },
+      "ServiceLinkQuality": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SendProfile"
+          },
+          {
+            "type": "object",
+            "required": [
+              "active_paths",
+              "congestion_window_bytes",
+              "rtt_ms",
+              "sent_packets",
+              "lost_packets"
+            ],
+            "properties": {
+              "active_paths": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "bandwidth_estimate_bps": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "congestion_window_bytes": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "lost_packets": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "pacing_bps": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "relay_host": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rtt_ms": {
+                "type": "number",
+                "format": "double"
+              },
+              "sent_packets": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        ]
+      },
+      "ServiceMeasurement": {
+        "type": "object",
+        "required": [
+          "mode",
+          "latency_ms",
+          "upload",
+          "download"
+        ],
+        "properties": {
+          "download": {
+            "$ref": "#/components/schemas/MeasuredBandwidth"
+          },
+          "latency_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/MeasurementMode"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/MeasuredBandwidth"
+          }
+        }
+      },
+      "ServicePaths": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "service_id",
+          "direction",
+          "routing",
+          "open_paths"
+        ],
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/ServiceDirection"
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "open_paths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenPath"
+            }
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "peer_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "routing": {
+            "$ref": "#/components/schemas/ServiceRouting"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "service_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ServicePort": {
+        "type": "object",
+        "description": "Wire counters for one port pair on the current service connection.",
+        "required": [
+          "id",
+          "local_port",
+          "remote_port",
+          "rtt_ms",
+          "sent_bytes",
+          "received_bytes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "local_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "received_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "remote_port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rtt_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "sent_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ServicePreview": {
+        "type": "object",
+        "required": [
+          "service",
+          "replaces_target",
+          "removes_endpoints",
+          "affected"
+        ],
+        "properties": {
+          "affected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServiceUser"
+            }
+          },
+          "removes_endpoints": {
+            "type": "boolean"
+          },
+          "replaces_target": {
+            "type": "boolean"
+          },
+          "service": {
+            "$ref": "#/components/schemas/Service"
+          }
+        }
+      },
+      "ServiceRouting": {
+        "type": "object",
+        "required": [
+          "parallel",
+          "ports",
+          "session",
+          "mode",
+          "preference",
+          "fallback"
+        ],
+        "properties": {
+          "decision_reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PathDecisionReason"
+              }
+            ]
+          },
+          "fallback": {
+            "type": "boolean",
+            "description": "The current path is a substitute for an unavailable pin or preferred transport."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/LinkMode"
+          },
+          "parallel": {
+            "$ref": "#/components/schemas/Parallelism"
+          },
+          "port_retry_in_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Remaining delay on the endpoint that opens additional ports.",
+            "minimum": 0
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServicePort"
+            }
+          },
+          "preference": {
+            "$ref": "#/components/schemas/PathPreference"
+          },
+          "session": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceRule": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "endpoint",
+              "kind"
+            ],
+            "properties": {
+              "endpoint": {
+                "$ref": "#/components/schemas/EndpointInput"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "port"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "adapter": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AdapterBinding"
+                  }
+                ]
+              },
+              "endpoints": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/EndpointInput"
+                }
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "service"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "program",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "program"
+                ]
+              },
+              "program": {
+                "$ref": "#/components/schemas/ProgramSelector"
+              },
+              "web_url": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "An optional link for one current port. An empty value clears it."
+              }
+            }
+          }
+        ]
+      },
+      "ServiceTraffic": {
+        "type": "object",
+        "required": [
+          "sent_bytes",
+          "received_bytes"
+        ],
+        "properties": {
+          "rate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceTrafficRate"
+              }
+            ]
+          },
+          "received_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sent_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ServiceTrafficRate": {
+        "type": "object",
+        "required": [
+          "sent_bytes_per_second",
+          "received_bytes_per_second"
+        ],
+        "properties": {
+          "received_bytes_per_second": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "sent_bytes_per_second": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ServiceTransport": {
+        "type": "object",
+        "required": [
+          "overrides",
+          "defaults",
+          "effective"
+        ],
+        "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/TransportSettings"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/TransportSettings"
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/ServiceTuning"
+          }
+        }
+      },
+      "ServiceTuning": {
+        "type": "object",
+        "properties": {
+          "congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Congestion"
+              }
+            ]
+          },
+          "download_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loss_compensation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "upload_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ServiceUser": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SessionStatus": {
+        "type": "object",
+        "required": [
+          "authenticated",
+          "local"
+        ],
+        "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
+          "local": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Settings": {
+        "type": "object",
+        "required": [
+          "node_name",
+          "infrastructure_mode",
+          "relay_urls",
+          "discovery_urls",
+          "management_listen"
+        ],
+        "properties": {
+          "address_probes": {
+            "$ref": "#/components/schemas/AddressProbes"
+          },
+          "direct_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Shared TCP and UDP port. Zero keeps UDP automatic and the TCP listener off.",
+            "minimum": 0
+          },
+          "discovery_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "egress": {
+            "$ref": "#/components/schemas/Egress"
+          },
+          "infrastructure_mode": {
+            "type": "string"
+          },
+          "keep_running": {
+            "type": "boolean"
+          },
+          "lan_discovery": {
+            "type": "boolean"
+          },
+          "management_listen": {
+            "type": "string"
+          },
+          "node_name": {
+            "type": "string"
+          },
+          "proxy_url": {
+            "type": "string"
+          },
+          "relay_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "start_on_boot": {
+            "type": "boolean"
+          },
+          "tcp": {
+            "$ref": "#/components/schemas/TcpSettings"
+          },
+          "transport": {
+            "$ref": "#/components/schemas/TransportSettings"
+          }
+        }
+      },
+      "SettingsView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Settings"
+          },
+          {
+            "$ref": "#/components/schemas/NetworkStatus"
+          },
+          {
+            "type": "object",
+            "required": [
+              "management_pending"
+            ],
+            "properties": {
+              "management_pending": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      },
+      "SetupRequest": {
+        "type": "object",
+        "required": [
+          "setup_token",
+          "node_name",
+          "password"
+        ],
+        "properties": {
+          "node_name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "setup_token": {
+            "type": "string"
+          }
+        }
+      },
+      "SetupStatus": {
+        "type": "object",
+        "required": [
+          "initialized"
+        ],
+        "properties": {
+          "initialized": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ShareClaim": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "name",
+          "claimed_at",
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "claimed_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "peer_id": {
+            "type": "string"
+          }
+        }
+      },
+      "ShareDuration": {
+        "type": "string",
+        "enum": [
+          "hour",
+          "day",
+          "week",
+          "permanent"
+        ]
+      },
+      "ShareLink": {
+        "type": "object",
+        "required": [
+          "id",
+          "service_id",
+          "service_name",
+          "max_devices",
+          "created_at",
+          "claim_until",
+          "closed",
+          "ended",
+          "claims"
+        ],
+        "properties": {
+          "claim_until": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "claims": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShareClaim"
+            }
+          },
+          "closed": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ended": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "max_devices": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "service_name": {
+            "type": "string"
+          }
+        }
+      },
+      "ShareOffer": {
+        "type": "object",
+        "required": [
+          "service",
+          "provider_name",
+          "already_authorized"
+        ],
+        "properties": {
+          "already_authorized": {
+            "type": "boolean"
+          },
+          "provider_name": {
+            "type": "string"
+          },
+          "service": {
+            "$ref": "#/components/schemas/RemoteService"
+          }
+        }
+      },
+      "SharePreview": {
+        "type": "object",
+        "required": [
+          "invitation"
+        ],
+        "properties": {
+          "invitation": {
+            "type": "string"
+          }
+        }
+      },
+      "ShareRequest": {
+        "type": "object",
+        "required": [
+          "invitation"
+        ],
+        "properties": {
+          "invitation": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryPort"
+            }
+          }
+        }
+      },
+      "Station": {
+        "type": "object",
+        "description": "Process-local counters. One station represents one operation on one host.",
+        "required": [
+          "kind",
+          "host",
+          "origin",
+          "attempts",
+          "in_flight",
+          "successes",
+          "failures",
+          "cancelled",
+          "status"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "control_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Selection by the transport, independent of relay login or probe success."
+          },
+          "failures": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "host": {
+            "type": "string"
+          },
+          "in_flight": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StationKind"
+          },
+          "last_attempt_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StationResult"
+              }
+            ]
+          },
+          "last_result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StationResult"
+              }
+            ]
+          },
+          "last_success_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "next_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/StationOrigin"
+          },
+          "service_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StationStatus"
+          },
+          "status_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "successes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "StationKind": {
+        "type": "string",
+        "enum": [
+          "relay",
+          "https",
+          "qad_v4",
+          "qad_v6",
+          "stun_v4",
+          "stun_v6",
+          "pkarr_publish",
+          "pkarr_lookup",
+          "dns_lookup"
+        ]
+      },
+      "StationOrigin": {
+        "type": "string",
+        "enum": [
+          "builtin",
+          "custom",
+          "fallback",
+          "peer"
+        ]
+      },
+      "StationResult": {
+        "type": "object",
+        "required": [
+          "at",
+          "status",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "http_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "local_record": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Set only for explicit local/peer discovery checks."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StationStatus"
+          }
+        }
+      },
+      "StationStatus": {
+        "type": "string",
+        "enum": [
+          "untested",
+          "standby",
+          "success",
+          "no_address",
+          "missing",
+          "invalid_record",
+          "resolve_failed",
+          "denied",
+          "incompatible",
+          "failed",
+          "timed_out",
+          "cancelled",
+          "closed",
+          "disconnected"
+        ]
+      },
+      "TcpAttempt": {
+        "type": "object",
+        "required": [
+          "at",
+          "source",
+          "stage",
+          "timings",
+          "families"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "families": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TcpFamilyResult"
+            }
+          },
+          "ip_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "local_egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LocalEgress"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/TcpSource"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/TcpStage"
+          },
+          "timings": {
+            "$ref": "#/components/schemas/TcpTimings"
+          }
+        }
+      },
+      "TcpCarrierState": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "connecting",
+          "ready",
+          "failed"
+        ]
+      },
+      "TcpFamilyResult": {
+        "type": "object",
+        "required": [
+          "ip_version",
+          "stage",
+          "elapsed_ms"
+        ],
+        "properties": {
+          "elapsed_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CoreError"
+              }
+            ]
+          },
+          "ip_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "stage": {
+            "$ref": "#/components/schemas/TcpStage"
+          }
+        }
+      },
+      "TcpSettings": {
+        "type": "object",
+        "properties": {
+          "bind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disable_port_mapping": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TcpSource": {
+        "type": "string",
+        "enum": [
+          "fixed",
+          "negotiated",
+          "listener"
+        ]
+      },
+      "TcpStage": {
+        "type": "string",
+        "enum": [
+          "skipped",
+          "resolve",
+          "bind",
+          "dial",
+          "accept",
+          "handshake",
+          "connected",
+          "ready",
+          "validate",
+          "validated"
+        ]
+      },
+      "TcpTimings": {
+        "type": "object",
+        "properties": {
+          "connect_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "exchange_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "sync_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "validate_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The requested service's path validation, independent of the shared socket."
+          }
+        }
+      },
+      "TransportSettings": {
+        "type": "object",
+        "description": "A zero window or bandwidth target selects automatic behavior.",
+        "properties": {
+          "congestion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Congestion"
+              }
+            ],
+            "default": "auto"
+          },
+          "download_mbps": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          },
+          "loss_compensation": {
+            "type": "boolean",
+            "default": true
+          },
+          "receive_window_mib": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          },
+          "send_window_mib": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          },
+          "stream_window_mib": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          },
+          "upload_mbps": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0,
+            "minimum": 0
+          }
+        }
+      },
+      "UpdateDevice": {
+        "type": "object",
+        "required": [
+          "alias"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string",
+            "description": "An empty string removes the local alias."
+          }
+        }
+      },
+      "UpdateEntry": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "UpdateService": {
+        "type": "object",
+        "properties": {
+          "expected_revocations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Peer IDs covered by the editor's confirmation of the preview.",
+            "uniqueItems": true
+          },
+          "expected_rule_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Include the revision read by the editor when replacing the whole rule."
+          },
+          "link_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LinkMode"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parallel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Parallelism"
+              }
+            ]
+          },
+          "rule": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ServiceRule"
+              }
+            ]
+          }
+        }
+      },
+      "UpdateServiceTuning": {
+        "type": "object",
+        "properties": {
+          "congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Congestion"
+              }
+            ]
+          },
+          "download_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loss_compensation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "upload_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateSettings": {
+        "type": "object",
+        "properties": {
+          "address_probes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AddressProbes"
+              }
+            ]
+          },
+          "direct_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "discovery_urls": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Egress"
+              }
+            ]
+          },
+          "infrastructure_mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keep_running": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "lan_discovery": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "management_listen": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relay_urls": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "start_on_boot": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "tcp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpdateTcp"
+              }
+            ]
+          },
+          "transport": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpdateTransport"
+              }
+            ]
+          }
+        }
+      },
+      "UpdateTcp": {
+        "type": "object",
+        "description": "Omitted fields keep their values. A null address clears it.",
+        "properties": {
+          "bind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disable_port_mapping": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateTransport": {
+        "type": "object",
+        "description": "Omitted fields keep their current values.",
+        "properties": {
+          "congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Congestion"
+              }
+            ]
+          },
+          "download_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "loss_compensation": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "receive_window_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "send_window_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "stream_window_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "upload_mbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "UseService": {
+        "type": "object",
+        "required": [
+          "peer_id",
+          "service_id"
+        ],
+        "properties": {
+          "endpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryPort"
+            }
+          },
+          "service_id": {
+            "type": "string"
+          }
+        }
+      },
+      "UsedServiceView": {
+        "type": "object",
+        "required": [
+          "entries",
+          "conflicts"
+        ],
+        "properties": {
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PortConflict"
+            }
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryView"
+            }
+          }
+        }
+      }
+    }
+  }
+}

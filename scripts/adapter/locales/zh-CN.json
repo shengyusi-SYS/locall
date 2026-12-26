@@ -1,0 +1,13 @@
+{
+  "usage": "bun run adapter init <目录>\nbun run adapter dev <目录> [--channel 名称] [--packet 十六进制] [--role provider|client]\nbun run adapter build <目录>\n\n可用 --lang zh-CN 或 --lang en 选择语言。",
+  "directory": "目录名请使用 1–48 个英文字母、数字、点、下划线或连字符",
+  "empty": "请选择空目录",
+  "created": "已创建 {{directory}}\n编辑 adapter.json 和 provider.ts，运行 bun run adapter dev \"{{directory}}\"",
+  "id": "适配包标识无效",
+  "conflict": "请只保留 {{entry}} 或 {{key}} 其中一项",
+  "module": "{{entry}} 需要打包成单个 JS 模块",
+  "role": "角色请选择 provider 或 client",
+  "binary": "请先运行 cargo build，或设置 LOCALL_BIN 指定 locall 可执行文件",
+  "channel": "请选择一个 UDP 通道",
+  "watch": "保存后自动重试，按 Ctrl+C 退出。"
+}
