@@ -317,7 +317,12 @@ impl TransportRuntime {
             udp_listen_addresses: self
                 .network
                 .listen_addresses(&self.endpoint.bound_sockets()),
-            tcp_listen_addresses: self.network.listen_addresses(&tcp),
+            tcp_listen_addresses: self
+                .network
+                .tcp_addresses(&tcp)
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
             tcp_listen_error,
             lan: self.discovery.status(),
             now: now_ms(),

@@ -38,13 +38,13 @@ export function ServiceRecipients({ service, peer, adapter }: { service: Provide
   })), () => setExpanded(null));
   return <>
     <section>
-      <SectionHeader title={t('service.devices')} count={shared.length} action={
+      <SectionHeader title={t('service.devices')} count={shared.length} action={service.enabled !== false &&
         <Button variant="light" leftSection={<IconShare size={16} />} onClick={() => setAdding(true)}>{t('sharing.share')}</Button>} />
       {adding && <ServiceShareDialog serviceId={service.id} onClose={() => setAdding(false)} />}
       <Accordion variant="filled" value={expanded} onChange={setExpanded} className="connections">
         {shared.map(({ peer_id, name }) => {
           const label = labels.find((item) => item.value === peer_id)?.label ?? name;
-          const link = serviceConnection(node, 'incoming', peer_id, service.id);
+          const link = service.enabled === false ? undefined : serviceConnection(node, 'incoming', peer_id, service.id);
           const endpoint = service.endpoints.find((item) => item.id === link?.last_attempt?.endpoint_id);
           const state = link?.active_flows ? serviceConnectionLabel(link, true) : link?.state === 'connected' ? t('link.idle')
             : link?.idle_released_at != null ? t('monitor.onDemand') : t('service.authorized');
@@ -68,8 +68,8 @@ export function ServiceRecipients({ service, peer, adapter }: { service: Provide
                 <Button component={Link} to={`/devices/${peer_id}`} state={{ back: true }} variant="subtle">{t('device.details')}</Button>
                 <Button variant="subtle" color="red" disabled={revoke.isPending} onClick={() => { revoke.reset(); setConfirm(peer_id); }}>{t('service.stop')}</Button>
               </Group>}
-              <LinkPaths peer={peer_id} service={{ id: service.id, direction: 'incoming', name: service.name, mode: service.link_mode, connection: link }}
-                endpointName={channelName(adapter, endpoint?.name) || endpoint?.target} />
+              {service.enabled !== false && <LinkPaths peer={peer_id} service={{ id: service.id, direction: 'incoming', name: service.name, mode: service.link_mode, connection: link }}
+                endpointName={channelName(adapter, endpoint?.name) || endpoint?.target} />}
             </Stack>}</Accordion.Panel>
           </Accordion.Item>;
         })}

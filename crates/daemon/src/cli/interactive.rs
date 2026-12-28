@@ -2,13 +2,13 @@ use std::io::{self, IsTerminal};
 
 use anyhow::{Result, bail};
 use dialoguer::{Confirm, Input, Select};
-use locall_core::{Device, ListeningProgram, NodeView, PortConflict};
+use locall_core::{Device, ListeningProgram, NodeView};
 use serde::Deserialize;
 
 use super::{
-    Control, CoreError, CreateService, EndpointInput, EntryPort, LinkMode, Pair, PairingView,
-    Parallelism, ProgramSelector, RemoteService, ServiceRule, invite_qr, list, policy_label,
-    target, unique_label,
+    Control, CoreError, CreateService, EndpointInput, LinkMode, Pair, PairingView, Parallelism,
+    ProgramSelector, RemoteService, ServiceRule, invite_qr, list, policy_label, target,
+    unique_label,
 };
 
 pub(crate) fn available(json: bool) -> bool {
@@ -293,7 +293,7 @@ pub(super) async fn choose_device(
     }))
 }
 
-pub(super) fn choose_service(services: &[RemoteService]) -> Result<Option<String>> {
+pub(super) fn choose_service(services: &[RemoteService]) -> Result<Option<&RemoteService>> {
     if services.is_empty() {
         bail!(CoreError::new("NOT_FOUND", tr!("prompt.noShares")));
     }
@@ -310,22 +310,13 @@ pub(super) fn choose_service(services: &[RemoteService]) -> Result<Option<String
         }
         label
     })?
-    .map(|index| services[index].id.clone()))
+    .map(|index| &services[index]))
 }
 
-pub(super) fn suggested_ports(conflicts: &[PortConflict]) -> Result<Option<Vec<EntryPort>>> {
-    super::output_conflicts(conflicts, None)?;
-    let proceed = Confirm::new()
+pub(super) fn confirm_ports() -> Result<bool> {
+    Ok(Confirm::new()
         .with_prompt(tr!("prompt.suggested"))
         .default(true)
-        .interact_opt()?;
-    Ok(proceed.filter(|value| *value).map(|_| {
-        conflicts
-            .iter()
-            .map(|conflict| EntryPort {
-                endpoint_id: conflict.endpoint_id.clone(),
-                port: conflict.suggested_port,
-            })
-            .collect()
-    }))
+        .interact_opt()?
+        .unwrap_or(false))
 }

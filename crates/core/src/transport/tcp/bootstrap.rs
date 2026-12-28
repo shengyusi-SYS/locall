@@ -5,13 +5,12 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Mutex as StdMutex, RwLock},
-    time::Duration,
 };
 
-use backon::{ExponentialBuilder, Retryable};
+use futures_util::{Stream, StreamExt, stream};
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
-    endpoint::{Connection, Side, transports::PathError},
+    endpoint::{Connection, Side},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -21,9 +20,13 @@ use tokio::{
     time::timeout,
 };
 
-use super::{Attempt, CONNECT_WAIT, Origin, SocketPath};
+use super::{
+    Attempt, CONNECT_WAIT, Origin, SocketPath,
+    addresses::{MAX_ADDRESSES, in_scope, listener_sources},
+    hints::DirectHint,
+};
 use crate::{
-    CoreError, Node, Result, protocol,
+    CoreError, Node, Result, TcpStage, protocol,
     transport::{TransportRuntime, peer_error},
 };
 
@@ -68,6 +71,11 @@ impl Listener {
 
 impl TransportRuntime {
     async fn receive_tcp(&self, mut socket: TcpStream) -> io::Result<()> {
+        // Android binds outgoing traffic by network handle. An accepted
+        // wildcard connection still needs to match the selected local IP.
+        if !self.network.accepts_source(socket.local_addr()?.ip()) {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         socket.write_all(self.endpoint.id().as_bytes()).await?;
         let mut prefix = [0];
         if socket.peek(&mut prefix).await? == 0 {
@@ -101,16 +109,29 @@ impl TransportRuntime {
         id: EndpointId,
         nonce: [u8; 16],
     ) -> io::Result<TcpStream> {
-        let mut socket = self
+        let socket = self
             .network
             .tcp_socket(route.next_source())?
             .connect(route.peer_addr)
             .await?;
-        let mut hint = [0; 32];
-        socket.read_exact(&mut hint).await?;
-        if &hint != id.as_bytes() {
+        let (hint, socket) = Self::read_hint(socket).await?;
+        if hint != id {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Self::claim_listener(socket, nonce).await
+    }
+
+    async fn read_hint(mut socket: TcpStream) -> io::Result<(EndpointId, TcpStream)> {
+        let mut hint = [0; 32];
+        socket.read_exact(&mut hint).await?;
+        let id = EndpointId::from_bytes(&hint).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok((id, socket))
+    }
+
+    pub(super) async fn claim_listener(
+        mut socket: TcpStream,
+        nonce: [u8; 16],
+    ) -> io::Result<TcpStream> {
         let mut message = [ADD_PORT; 17];
         message[1..].copy_from_slice(&nonce);
         socket.write_all(&message).await?;
@@ -123,17 +144,16 @@ impl TransportRuntime {
         self.tcp_listener.status.read().unwrap().clone()
     }
 
-    pub(in crate::transport) async fn start_tcp_listener(&self) {
+    pub(in crate::transport) async fn start_tcp_listener(&self, rebind: bool) {
         let listener = &self.tcp_listener;
-        self.carrier.refresh(&self.network);
         let port = self.settings.direct_port;
         if port == 0 {
             return;
         }
         let mut tasks = listener.tasks.lock().await;
-        // Bound wildcard listeners follow address changes. Only Windows
-        // binds the listener to a specific IP in prefer-physical mode.
-        if !tasks.is_empty() && !(cfg!(windows) && self.network.constrained()) {
+        // Wildcards follow address changes. Device-bound listeners also depend
+        // on the interface handle, and Windows binds to a concrete local IP.
+        if !tasks.is_empty() && !rebind && !(cfg!(windows) && self.network.constrained()) {
             return;
         }
         for task in tasks.drain(..) {
@@ -189,24 +209,57 @@ impl TransportRuntime {
             .authenticated_path(conn, |route| route.origin == Origin::Listener)
     }
 
-    pub(super) async fn tcp_hint(
-        &self,
+    /// A silent or unexpected listener must not win the source-address race.
+    /// Initial pairing has no expected peer, but still skips our own listener.
+    pub(super) fn tcp_hint<'a>(
+        &'a self,
         address: SocketAddr,
-        attempt: Attempt<'_>,
-    ) -> io::Result<(EndpointId, TcpStream)> {
+        expected: Option<EndpointId>,
+        attempt: Attempt<'a>,
+        origin: Origin,
+        hints: &[DirectHint],
+    ) -> impl Future<Output = Option<(EndpointId, TcpStream)>> + 'a + use<'a> {
+        let sockets = self.tcp_hints(address, attempt, origin, hints);
+        async move {
+            sockets
+                .filter(|(id, _)| {
+                    std::future::ready(
+                        *id != self.endpoint.id() && expected.is_none_or(|peer| peer == *id),
+                    )
+                })
+                .next()
+                .await
+        }
+    }
+
+    pub(super) fn tcp_hints<'a>(
+        &'a self,
+        address: SocketAddr,
+        attempt: Attempt<'a>,
+        origin: Origin,
+        hints: &[DirectHint],
+    ) -> impl Stream<Item = (EndpointId, TcpStream)> + Unpin + 'a + use<'a> {
         let ipv6 = address.is_ipv6();
-        attempt.start_sockets(ipv6, 1, false);
-        let mut socket = self
-            .network
-            .connect_tcp(address)
-            .await
-            .inspect_err(|_| attempt.socket_result(ipv6, crate::TcpStage::Dial))?;
-        attempt.socket_result(ipv6, crate::TcpStage::Connected);
-        let mut id = [0; 32];
-        socket.read_exact(&mut id).await?;
-        let hint =
-            EndpointId::from_bytes(&id).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        Ok((hint, socket))
+        let in_scope = origin == Origin::Dial || in_scope(&self.network, hints, address);
+        attempt.target(address);
+        let dial = move |source| async move {
+            attempt.start_sockets(ipv6, 1, in_scope);
+            let socket = self
+                .network
+                .outbound_socket(address, source)
+                .inspect_err(|e| attempt.socket_failed(ipv6, TcpStage::Bind, e))?;
+            let socket = self
+                .network
+                .connect_socket(socket, address)
+                .await
+                .inspect_err(|e| attempt.socket_failed(ipv6, TcpStage::Dial, e))?;
+            attempt.connected(origin, address);
+            Self::read_hint(socket).await
+        };
+        stream::iter(listener_sources(&self.network, hints, address))
+            .map(dial)
+            .buffer_unordered(MAX_ADDRESSES)
+            .filter_map(|result| std::future::ready(result.ok()))
     }
 
     pub(super) async fn bootstrap_control(
@@ -234,7 +287,7 @@ impl TransportRuntime {
         // Only the QUIC client can add a path. Prefer the established control
         // connection if a native route won the original dial.
         let conn = match control {
-            Some(conn) if conn.side() == Side::Client && !peer.tcp.active() => conn,
+            Some(conn) if conn.side() == Side::Client => conn,
             _ => self
                 .endpoint
                 .connect(
@@ -245,17 +298,7 @@ impl TransportRuntime {
                 .map_err(peer_error)?,
         };
         if !conn.paths().iter().any(|p| *p.remote_addr() == remote) {
-            // A new connection can authenticate over UDP before the peer
-            // issues IDs for additional paths. Keep the original dial deadline.
-            (|| conn.open_custom_path(route.local.clone(), route.remote.clone()))
-                .retry(
-                    ExponentialBuilder::default()
-                        .with_min_delay(Duration::from_millis(20))
-                        .without_max_times(),
-                )
-                .when(|e| *e == PathError::RemoteCidsExhausted && conn.close_reason().is_none())
-                .await
-                .map_err(peer_error)?;
+            route.open(&conn).await.map_err(peer_error)?;
         }
         self.register_connection(node.clone(), conn.clone()).await;
         Ok(conn)
@@ -273,7 +316,7 @@ impl TransportRuntime {
         let runtime = self.clone();
         self.spawn(async move {
             tokio::pin!(pipe);
-            let id = tokio::select! {
+            let (id, channel) = tokio::select! {
                 biased;
                 result = timeout(CONNECT_WAIT, auth) => match result {
                     Ok(Ok(id)) => id,
@@ -284,7 +327,7 @@ impl TransportRuntime {
             let peer = runtime.peers.get(&id.to_string()).await;
             tokio::select! {
                 _ = pipe => {},
-                _ = peer.tcp.route.closed() => {},
+                _ = channel.unused() => {},
             }
             peer.tcp.retire(&runtime.endpoint, id, remote).await;
         });

@@ -1,7 +1,7 @@
 //! Compare one live transfer using receiving counters, never queued writes.
 use super::{
-    Demand, Duration, Instant, PathDecisionReason, PathStrategy, Quality, Result, Selection,
-    ServiceRequest, Session, Window, unavailable,
+    AdaptivePath, Demand, Duration, Instant, PathDecisionReason, PathStrategy, Quality, Result,
+    Selection, ServiceRequest, Session, Window, unavailable,
 };
 use crate::protocol::{Delivery, PathReview, Response};
 
@@ -21,11 +21,11 @@ impl Transfer {
         self.streak > 0 || self.requested || self.tried.is_some()
     }
 
-    pub(super) fn compared(&mut self, rate: u64) {
-        *self = Self {
-            tried: Some(rate),
+    pub(super) fn after_trial(tried: Option<u64>) -> Self {
+        Self {
+            tried,
             ..Self::default()
-        };
+        }
     }
 
     pub(super) fn ready(&mut self, window: Window, demand: Demand, bandwidth: bool) -> bool {
@@ -56,9 +56,10 @@ impl Transfer {
 
 impl Quality {
     fn delivery(&self, received: u64, ports: usize, demand: Demand) -> Option<Delivery> {
-        (!demand.realtime && !demand.receiver_blocked).then_some(Delivery {
+        (demand.realtime || !demand.receiver_blocked).then_some(Delivery {
             received,
             blocked: demand.blocked,
+            realtime: demand.realtime,
             ports,
             revision: self.delivery_revision,
         })
@@ -87,7 +88,20 @@ struct Sample {
     ends: [Delivery; 2],
 }
 
+enum Trial {
+    Faster(u64),
+    NoGain,
+    Realtime,
+}
+
 impl Sample {
+    fn added_ports(&self, previous: &Self) -> bool {
+        self.ends
+            .iter()
+            .zip(&previous.ends)
+            .any(|(a, b)| a.ports > b.ports)
+    }
+
     fn rates(&self, previous: &Self) -> Result<[u64; 2]> {
         let seconds = (self.at - previous.at).as_secs_f64();
         let mut rates = [0; 2];
@@ -100,52 +114,84 @@ impl Sample {
         Ok(rates)
     }
 
-    fn baseline(&self, before: &Self, bandwidth: bool) -> Result<Option<(usize, u64)>> {
+    fn dominant(&self, before: &Self) -> Result<(usize, u64, bool)> {
         let rates = self.rates(before)?;
         // A stalled transfer can still carry requests in the reverse direction.
         // Prioritize the receiver opposite a persistently blocked writer.
         let pressured = |i: usize| self.ends[1 - i].blocked && before.ends[1 - i].blocked;
         let i = usize::from((pressured(1), rates[1]) > (pressured(0), rates[0]));
-        Ok((pressured(i) || (bandwidth && rates[i] >= MIN_RATE)).then_some((i, rates[i])))
+        Ok((i, rates[i], pressured(i)))
+    }
+
+    fn trial_rate(&self, before: &Self, direction: usize) -> Result<u64> {
+        let (receiver, rate, blocked) = self.dominant(before)?;
+        if receiver != direction || (rate == 0 && !blocked) {
+            // The application changed direction or stopped sending.
+            return Err(unavailable());
+        }
+        Ok(rate)
     }
 }
 
 impl Selection<'_> {
-    async fn sample(&self) -> Result<Sample> {
+    // Either end can see interactive traffic before the first packet reaches
+    // the other. Stop comparing without moving a live channel a second time.
+    async fn sample(&self) -> Result<Option<Sample>> {
         let path_id = self.route.id.to_string();
         let request = ServiceRequest::Delivery {
             path_id: path_id.clone(),
         };
-        let Response::Delivered(peer) = self.session.exchange(self.node, request).await? else {
-            return Err(unavailable());
-        };
+        let reply = self.session.exchange(self.node, request).await;
         let local = self.session.delivery(&path_id)?;
         if !self.valid() {
             return Err(unavailable());
         }
-        Ok(Sample {
-            at: Instant::now(),
-            ends: [local, peer],
-        })
-    }
-
-    async fn trial(&self, direction: usize, baseline: u64) -> Result<Option<u64>> {
-        // Allow new aggregate ports to join, then require two comparable
-        // windows. A burst of buffered writes alone cannot win the trial.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let before = self.sample().await?;
-        let better = |rates: [u64; 2]| {
-            rates[direction] > baseline && rates[direction] >= rates[1 - direction]
-        };
-        tokio::time::sleep(SAMPLE / 2).await;
-        let mid = self.sample().await?;
-        if !better(mid.rates(&before)?) {
+        // A missing reply must not force a rollback over local live traffic.
+        if local.realtime {
             return Ok(None);
         }
-        tokio::time::sleep(SAMPLE / 2).await;
-        let end = self.sample().await?;
-        let rate = end.rates(&before)?[direction];
-        Ok((better(end.rates(&mid)?) && rate >= baseline + baseline / 5).then_some(rate))
+        let Response::Delivered(peer) = reply? else {
+            return Err(unavailable());
+        };
+        Ok((!peer.realtime).then_some(Sample {
+            at: Instant::now(),
+            ends: [local, peer],
+        }))
+    }
+
+    async fn trial(&self, direction: usize, baseline: u64) -> Result<Trial> {
+        // Require two consecutive windows. A late port can restart the
+        // sample within the same trial, never extend it beyond four windows.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(mut start) = self.sample().await? else {
+            return Ok(Trial::Realtime);
+        };
+        let mut mid = None;
+        for _ in 0..4 {
+            tokio::time::sleep(SAMPLE / 2).await;
+            let Some(end) = self.sample().await? else {
+                return Ok(Trial::Realtime);
+            };
+            let previous = mid.as_ref().unwrap_or(&start);
+            if end.added_ports(previous) {
+                start = end;
+                mid = None;
+                continue;
+            }
+            if end.trial_rate(previous, direction)? <= baseline {
+                return Ok(Trial::NoGain);
+            }
+            if mid.is_some() {
+                let rate = end.rates(&start)?[direction];
+                return Ok(if rate >= baseline + baseline / 5 {
+                    Trial::Faster(rate)
+                } else {
+                    Trial::NoGain
+                });
+            }
+            mid = Some(end);
+        }
+        Err(unavailable())
     }
 
     pub(super) async fn review_delivery(&mut self) -> Result<()> {
@@ -179,15 +225,24 @@ impl Selection<'_> {
     async fn compare_bandwidth(&mut self) -> Result<()> {
         let candidate = self.alternative(PathReview::Delivery).await?.to_string();
         let bandwidth = self.previous.strategy == PathStrategy::Bandwidth;
-        let before = self.sample().await?;
-        tokio::time::sleep(SAMPLE).await;
-        let Some((direction, baseline)) = self.sample().await?.baseline(&before, bandwidth)? else {
+        let Some(before) = self.sample().await? else {
             return Ok(());
         };
+        tokio::time::sleep(SAMPLE).await;
+        let Some(after) = self.sample().await? else {
+            return Ok(());
+        };
+        let (direction, baseline, blocked) = after.dominant(&before)?;
+        if !blocked && (!bandwidth || baseline < MIN_RATE) {
+            return Ok(());
+        }
 
         let original = self.route.id.to_string();
-        self.switch(candidate.clone(), PathDecisionReason::Trial)
-            .await?;
+        self.switch(AdaptivePath::new(
+            candidate.clone(),
+            PathDecisionReason::Trial,
+        ))
+        .await?;
         let outcome = self.trial(direction, baseline).await;
         if self.runtime.measurement_busy() {
             drop(self.runtime.measurement_slot.acquire().await);
@@ -196,26 +251,30 @@ impl Selection<'_> {
             return Ok(());
         }
         let revision = self.session.quality.lock().unwrap().revision;
-        let (id, reason, rate) = match outcome {
-            Ok(Some(rate)) if revision == self.revision => {
+        let (id, reason, compared_bytes_per_second) = match outcome {
+            Ok(Trial::Realtime) => (candidate, PathDecisionReason::Realtime, None),
+            Ok(Trial::Faster(rate)) if revision == self.revision => {
                 let reason = if bandwidth {
                     PathDecisionReason::Bandwidth
                 } else {
                     PathDecisionReason::Delivery
                 };
-                (candidate, reason, rate)
+                (candidate, reason, Some(rate))
             }
-            _ => (original, PathDecisionReason::Restored, baseline),
+            Ok(Trial::NoGain) if revision == self.revision => {
+                (original, PathDecisionReason::Restored, Some(baseline))
+            }
+            _ => (original, PathDecisionReason::Inconclusive, None),
         };
         // A speed test invalidates the sample but must not strand a trial.
         // switch checks the exact trial, preference and exit under the lock.
         self.revision = revision;
-        self.switch(id, reason).await?;
-        let mut quality = self.session.quality.lock().unwrap();
-        if quality.revision == self.revision {
-            quality.compared(rate);
-        }
-        Ok(())
+        self.switch(AdaptivePath {
+            id,
+            reason,
+            compared_bytes_per_second,
+        })
+        .await
     }
 }
 
@@ -246,13 +305,19 @@ fn a_stalled_transfer_can_have_return_traffic_but_not_change_port_counts() {
         at: at + SAMPLE,
         ends: [end(&quality, 400, true), end(&quality, 0, false)],
     };
-    assert_eq!(after.baseline(&before, false).unwrap(), Some((1, 0)));
+    assert_eq!(after.dominant(&before).unwrap(), (1, 0, true));
+    assert_eq!(after.trial_rate(&before, 1).unwrap(), 0);
+    after.ends[0].blocked = false;
+    assert!(after.trial_rate(&before, 1).is_err());
+    after.ends[1].ports = 3;
+    assert!(after.added_ports(&before));
     after.ends[1].ports = 1;
-    assert!(after.baseline(&before, false).is_err());
+    assert!(!after.added_ports(&before));
+    assert!(after.dominant(&before).is_err());
     // The peer lost and replaced one port before the second reading.
     quality.invalidate_delivery();
     quality.invalidate_delivery();
     after.ends[1] = end(&quality, 0, false);
     assert_eq!(quality.revision, selection);
-    assert!(after.baseline(&before, false).is_err());
+    assert!(after.dominant(&before).is_err());
 }

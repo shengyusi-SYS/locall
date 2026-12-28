@@ -9,12 +9,12 @@ import { useLocalizedForm } from '../useLocalizedForm';
 import { notifications } from '@mantine/notifications';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, read } from '../api/client';
-import { linksQuery, nodeQuery, settingsQuery } from '../api/queries';
+import { linksQuery, restartForwarding, saveSettings } from '../api/queries';
 import type { NodeView, Settings } from '../api/types';
 import { CloudflareSetup } from './CloudflareSetup';
 import { ErrorNotice, useCommand } from './shared';
 import { DirectPort, NetworkEgress, TcpPunch } from './NetworkAccess';
-import { networkPatch, networkValues } from '../networkDraft';
+import { canMapPort, networkEdits, networkPatch, networkValues, restoreNetworkEdits } from '../networkDraft';
 import { TransportTuning } from './TransportTuning';
 
 const networkLabels = { direct_port: 'network.directPort', tcp: 'network.tcpPunch', infrastructure: 'network.infrastructure', transport: 'tuning.title', egress: 'network.egress' } as const;
@@ -26,13 +26,7 @@ export function PendingChanges({ settings, node, dirty }: NetworkProps & { dirty
   const summary = useRef<HTMLDivElement>(null);
   const pending = settings.network_pending;
   const apply = useCommand(async () => {
-    const result = await read(api.POST('/api/v1/runtime/restart'));
-    await Promise.all([nodeQuery, settingsQuery].map(({ queryKey }) => client.cancelQueries({ queryKey })));
-    client.setQueryData(nodeQuery.queryKey, result);
-    client.setQueryData(settingsQuery.queryKey, (current) => current && ({
-      ...current, network_pending: result.network_pending,
-      active_transport: result.active_transport, active_egress: result.active_egress,
-    }));
+    const result = await restartForwarding(client);
     if (result.runtime === 'running' && !result.network_pending.length) notifications.show({ message: t('network.applied') });
   });
   useDidUpdate(() => {
@@ -66,7 +60,7 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
   const [cloudflare, setCloudflare] = useState(false);
   const draftKey = ['network-draft', useLocation().key];
   const [draft] = useState(() => client.getQueryData<{
-    values: ReturnType<typeof networkValues>; advanced: string | null;
+    edits: ReturnType<typeof networkEdits>; advanced: string | null;
   }>(draftKey));
   const [advanced, setAdvanced] = useState<string | null>(draft?.advanced ?? null);
   const network = useQuery({
@@ -96,26 +90,23 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
   });
   const { egress } = form.values;
   const changed = form.isDirty();
-  const restore = (data: Settings) => {
-    const values = networkValues(data);
-    form.setValues(values);
-    form.resetDirty(values);
+  const restore = (data: Settings, edits?: ReturnType<typeof networkEdits>) => {
+    const saved = networkValues(data);
+    form.resetDirty(saved);
+    form.setValues(edits ? restoreNetworkEdits(saved, edits) : saved);
   };
   useEffect(() => { onDirty(changed); }, [changed, onDirty]);
-  useEffect(() => {
-    if (!changed) restore(settings);
-  }, [settings, changed]);
-  // A detour to the monitor returns to the same history entry. Restore
-  // edits against the saved values so the form still sends a partial patch.
+  // The monitor can return to cached settings before a fresh read completes.
+  useDidUpdate(() => {
+    restore(settings, networkEdits(form.getValues(), form.isDirty));
+  }, [settings]);
   useEffect(() => {
     if (!draft) return;
-    form.setValues(draft.values);
+    restore(settings, draft.edits);
     client.removeQueries({ queryKey: draftKey });
   }, []);
   const save = useCommand(async () => {
-    const saved = await read(api.PATCH('/api/v1/settings', { body: networkPatch(form.values, form.isDirty) }));
-    await client.cancelQueries({ queryKey: settingsQuery.queryKey });
-    client.setQueryData(settingsQuery.queryKey, saved);
+    const saved = await saveSettings(client, networkPatch(form.values, form.isDirty));
     restore(saved);
     onDirty(false);
     notifications.show({ message: t('network.saved') });
@@ -134,7 +125,7 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
     <Group justify="space-between" gap="xs">
       <Title order={2}>{t('network.deviceDefaults')}</Title>
       <Button component={Link} to="/links?view=stations" state={{ back: true }} variant="subtle" size="compact-sm"
-        onClick={() => { if (changed) client.setQueryData(draftKey, { values: form.values, advanced }); }}
+        onClick={() => { if (changed) client.setQueryData(draftKey, { edits: networkEdits(form.values, form.isDirty), advanced }); }}
         leftSection={<IconActivity size={16} />}>{t('monitor.title')}</Button>
     </Group>
     <Switch className="setting-switch" labelPosition="left" label={t('network.discoveryLan')} description={t('network.lanVisibility')} disabled={save.isPending}
@@ -142,7 +133,7 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
     {report?.lan.status === 'unavailable' && form.values.lan && <Text size="xs" c="orange">{t('network.lan_unavailable')}</Text>}
     <DirectPort form={form} disabled={save.isPending} report={settings.network_pending.includes('direct_port') ? undefined : report} />
     {network.isPending && <Skeleton h={72} />}
-    {network.data && <NetworkEgress network={network.data} value={egress} active={settings.active_egress}
+    {network.data && <NetworkEgress node={node} network={network.data} value={egress} settings={settings}
       disabled={save.isPending} onChange={(value) => form.setFieldValue('egress', value)} />}
     <ErrorNotice error={network.error ?? (running && links.error)} />
     <Stack gap={6}>
@@ -197,7 +188,7 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
         </Accordion.Item>
         <Accordion.Item value="tcp">
           <Accordion.Control><Group component="span" justify="space-between" gap="xs" pr="xs">
-            {t('network.tcpPunch')}<Text component="span" size="xs" c="dimmed">{form.values.ip || (egress.mode !== 'interface' && !form.values.mapping) ? t('common.custom') : t('common.auto')}</Text>
+            {t('network.tcpPunch')}<Text component="span" size="xs" c="dimmed">{form.values.ip || (canMapPort(egress) && !form.values.mapping) ? t('common.custom') : t('common.auto')}</Text>
           </Group></Accordion.Control>
           <Accordion.Panel><TcpPunch form={form} network={network.data} disabled={save.isPending} /></Accordion.Panel>
         </Accordion.Item>
@@ -208,7 +199,7 @@ export function NetworkSettings({ settings, node, onDirty }: NetworkProps & { on
     {changed && <Stack className="network-save" gap="xs">
       <ErrorNotice error={save.error} />
       <Group justify="space-between" gap="sm">
-        <Text c="dimmed" size="xs">{running ? t('network.saveHint') : t('network.nextStart')}</Text>
+        {node?.runtime !== 'waiting' && <Text c="dimmed" size="xs">{running ? t('network.saveHint') : t('network.nextStart')}</Text>}
         <Group gap="xs" ml="auto">
           <Button variant="subtle" color="gray" disabled={save.isPending}
             onClick={() => { restore(settings); save.reset(); }}>{t('common.cancel')}</Button>

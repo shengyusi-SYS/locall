@@ -1,6 +1,6 @@
 //! The desktop entry point reuses the node process and passes invitations to its WebUI.
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions, TryLockError},
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -30,33 +30,28 @@ pub async fn open(
 }
 
 pub async fn start(data_dir: &Path, config: Option<&Path>, web_dir: Option<&Path>) -> Result<Url> {
-    match super::lock_data_dir(data_dir) {
-        Ok(lock) => {
-            // Clear a previous process's address while we still own its process lock.
-            let _ = std::fs::remove_file(data_dir.join("management.url"));
-            let saved_config = data_dir.join("host-config.json");
-            let config =
-                config.or_else(|| saved_config.is_file().then_some(saved_config.as_path()));
-            let saved_web_dir = if web_dir.is_none() {
-                config
-                    .and_then(|path| std::fs::read(path).ok())
-                    .and_then(|bytes| serde_json::from_slice::<ManageConfig>(&bytes).ok())
-                    .map(|config| config.web_dir)
-            } else {
-                None
-            };
-            let web_dir = web_dir
-                .map(Path::to_path_buf)
-                .or(saved_web_dir)
-                .unwrap_or_else(super::default_web_dir);
-            let host = desktop_host(data_dir, config, &web_dir)?;
-            drop(lock);
-            if !host.start().await.map_err(|error| error.0)? {
-                spawn_detached(data_dir, config)?;
-            }
+    if let Some(lock) = try_lock_data_dir(data_dir)? {
+        // Clear a previous process's address while we still own its process lock.
+        let _ = std::fs::remove_file(data_dir.join("management.url"));
+        let saved_config = data_dir.join("host-config.json");
+        let config = config.or_else(|| saved_config.is_file().then_some(saved_config.as_path()));
+        let saved_web_dir = if web_dir.is_none() {
+            config
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice::<ManageConfig>(&bytes).ok())
+                .map(|config| config.web_dir)
+        } else {
+            None
+        };
+        let web_dir = web_dir
+            .map(Path::to_path_buf)
+            .or(saved_web_dir)
+            .unwrap_or_else(super::default_web_dir);
+        let host = desktop_host(data_dir, config, &web_dir)?;
+        drop(lock);
+        if !host.start().await.map_err(|error| error.0)? {
+            spawn_detached(data_dir, config)?;
         }
-        Err(error) if process_is_locked(&error) => {}
-        Err(error) => return Err(error),
     }
 
     // Management writes the launch address once its listener is bound.
@@ -122,15 +117,39 @@ fn spawn_detached(data_dir: &Path, config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+pub fn lock_data_dir(directory: &Path) -> Result<File> {
+    try_lock_data_dir(directory)?
+        .ok_or(TryLockError::WouldBlock)
+        .context(tr!("runtime.locked"))
+}
+
+pub fn try_lock_data_dir(directory: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let existed = directory.exists();
+    std::fs::create_dir_all(directory).context(tr!("runtime.create"))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let file = locall_core::store::private_write_options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .open(directory.join("node.lock"))
+        .context(tr!("runtime.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error).context(tr!("runtime.locked")),
+    }
+}
+
 pub fn running(data_dir: &Path) -> Result<bool> {
     if !data_dir.join("node.lock").try_exists()? {
         return Ok(false);
     }
-    match super::lock_data_dir(data_dir) {
-        Ok(_) => Ok(false),
-        Err(error) if process_is_locked(&error) => Ok(true),
-        Err(error) => Err(error),
-    }
+    Ok(try_lock_data_dir(data_dir)?.is_none())
 }
 
 pub async fn stop(data_dir: &Path, options: &Options) -> Result<()> {
@@ -195,6 +214,7 @@ pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
     let node = node?;
     let address = control.origin();
     let name = node["name"].as_str().unwrap_or("Locall");
+    let version = node["version"].as_str().unwrap_or("—");
     let active = node["active_flows"].as_u64().unwrap_or_default();
     let connected = node["service_connections"].as_array().map_or(0, |links| {
         links
@@ -202,10 +222,11 @@ pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
             .filter(|link| link["state"] == "connected")
             .count()
     });
-    let runtime = cli::runtime_label(&node["runtime"]);
+    let runtime = cli::runtime_label(&node);
     let mut summary = tr!(
         "start.status",
         name = name,
+        version = version,
         runtime = runtime,
         connected = connected,
         active = active,
@@ -220,13 +241,6 @@ pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
         options.json,
         &[],
         &summary,
-    )
-}
-
-pub fn process_is_locked(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<std::fs::TryLockError>(),
-        Some(std::fs::TryLockError::WouldBlock)
     )
 }
 

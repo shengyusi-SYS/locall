@@ -3,11 +3,11 @@
 use super::{
     Node,
     pairing::require_pair,
-    runtime::{State, StoppingTasks, drain},
+    runtime::{FlowScope, State, StoppingTasks},
     services::binding,
 };
 use crate::{AdapterBinding, CoreError, Protocol, Result, model::*};
-use sqlx::{Row, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool};
 use std::{collections::HashMap, net::SocketAddr};
 
 fn stale() -> CoreError {
@@ -18,7 +18,20 @@ fn stale() -> CoreError {
 }
 
 impl State {
-    /// Retire only the affected provider sessions after the database commit.
+    /// Permanent loss of authorization retires both admissions and connections.
+    /// A temporary pause instead disconnects and keeps the traffic counters.
+    pub(super) fn retire_provided_service(
+        &mut self,
+        service: &str,
+        peer: Option<&str>,
+    ) -> StoppingTasks {
+        let tasks = self.stop_flows(FlowScope::ProvidedService { service, peer });
+        if let Some(runtime) = &self.transport {
+            runtime.close_provided_service(service, peer);
+        }
+        tasks
+    }
+
     pub(super) fn stop_grants(
         &mut self,
         node: &Node,
@@ -26,9 +39,8 @@ impl State {
     ) -> StoppingTasks {
         let mut tasks = Vec::new();
         for (peer, service) in withdrawn {
-            tasks.extend(self.collect_flows(Some(&peer), Some(&service), None));
+            tasks.extend(self.retire_provided_service(&service, Some(&peer)));
             if let Some(runtime) = &self.transport {
-                runtime.close_provided_service(&service, Some(&peer));
                 runtime.announce_change(node.clone(), Some(peer));
             }
         }
@@ -85,13 +97,14 @@ impl Node {
         let service_id = service_id.to_owned();
         self.execute(move |state| {
             Box::pin(async move {
-                sqlx::query("SELECT * FROM grant_status WHERE service_id=? ORDER BY peer_id")
+                Ok(
+                    sqlx::query_as(
+                        "SELECT * FROM grant_status WHERE service_id=? ORDER BY peer_id",
+                    )
                     .bind(service_id)
                     .fetch_all(&state.pool)
-                    .await?
-                    .iter()
-                    .map(grant_row)
-                    .collect()
+                    .await?,
+                )
             })
         })
         .await
@@ -105,55 +118,44 @@ impl Node {
     ) -> Result<Grant> {
         let (service_id, peer_id) = (service_id.to_owned(), peer_id.to_owned());
         let node = self.clone();
-        let (grant, tasks) = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let (pairing_id, guest): (String, bool) = sqlx::query_as(
-                        "SELECT pairing_id,guest FROM devices WHERE peer_id=? AND mutual=1",
-                    )
-                    .bind(&peer_id)
-                    .fetch_optional(&state.pool)
-                    .await?
-                    .ok_or_else(|| {
-                        CoreError::new("PAIR_REQUIRED", "Confirm pairing on both devices first")
-                    })?;
-                    let (_, generation) = state
-                        .share_target(&service_id, request.as_ref().map(|r| r.target_generation))
-                        .await?;
-                    let change = match request {
-                        None => GrantChange::Revoke,
-                        Some(selected) if selected.pairing_id != pairing_id => return Err(stale()),
-                        Some(_) if guest => {
-                            return Err(CoreError::new(
-                                "PAIR_REQUIRED",
-                                "Pair this device or send a share link",
-                            ));
-                        }
-                        Some(_) => GrantChange::Direct,
-                    };
-                    let mut tx = state.pool.begin().await?;
-                    let (grant, changed) = write_grant(
-                        &mut tx,
-                        &peer_id,
-                        &service_id,
-                        &pairing_id,
-                        generation,
-                        change,
-                    )
+        self.execute_and_drain(move |state| {
+            Box::pin(async move {
+                let (pairing_id, guest) = require_pair(&state.pool, &peer_id).await?;
+                let (_, generation) = state
+                    .share_target(&service_id, request.as_ref().map(|r| r.target_generation))
                     .await?;
+                let change = match request {
+                    None => GrantChange::Revoke,
+                    Some(selected) if selected.pairing_id != pairing_id => return Err(stale()),
+                    Some(_) if guest => {
+                        return Err(CoreError::new(
+                            "PAIR_REQUIRED",
+                            "Pair this device or send a share link",
+                        ));
+                    }
+                    Some(_) => GrantChange::Direct,
+                };
+                let mut tx = state.pool.begin().await?;
+                let (grant, changed) = write_grant(
+                    &mut tx,
+                    &peer_id,
+                    &service_id,
+                    &pairing_id,
+                    generation,
+                    change,
+                )
+                .await?;
 
-                    state.commit(tx).await?;
-                    let tasks = if changed {
-                        state.stop_grants(&node, [(peer_id, service_id)])
-                    } else {
-                        vec![]
-                    };
-                    Ok((grant, tasks))
-                })
+                state.commit(tx).await?;
+                let tasks = if changed {
+                    state.stop_grants(&node, [(peer_id, service_id)])
+                } else {
+                    vec![]
+                };
+                Ok((grant, tasks))
             })
-            .await?;
-        drain(tasks).await;
-        Ok(grant)
+        })
+        .await
     }
 }
 
@@ -177,22 +179,18 @@ pub(super) async fn write_grant(
         GrantChange::Claim(link) => (true, Some(link)),
         GrantChange::Revoke => (false, None),
     };
-    let existing = sqlx::query("SELECT * FROM grant_status WHERE peer_id=? AND service_id=?")
-        .bind(peer)
-        .bind(service)
-        .fetch_optional(&mut **tx)
-        .await?
-        .as_ref()
-        .map(grant_row)
-        .transpose()?;
-    let changed = existing.as_ref().is_none_or(|old| {
-        old.enabled != enabled
-            || (enabled && old.share_link_id.as_deref() != link_id)
-            || old.pairing_id != pairing
-            || old.target_generation != target_generation
-    });
-    if !changed {
-        return Ok((existing.unwrap(), false));
+    let current = || {
+        sqlx::query_as::<_, Grant>("SELECT * FROM grant_status WHERE peer_id=? AND service_id=?")
+            .bind(peer)
+            .bind(service)
+    };
+    if let Some(old) = current().fetch_optional(&mut **tx).await?
+        && old.enabled == enabled
+        && (!enabled || old.share_link_id.as_deref() == link_id)
+        && old.pairing_id == pairing
+        && old.target_generation == target_generation
+    {
+        return Ok((old, false));
     }
     sqlx::query(
         "INSERT INTO grants(peer_id,service_id,pairing_id,target_generation,enabled,path_strategy,share_link_id)
@@ -211,34 +209,17 @@ pub(super) async fn write_grant(
     .bind(link_id)
     .execute(&mut **tx)
     .await?;
-    let row = sqlx::query("SELECT * FROM grant_status WHERE peer_id=? AND service_id=?")
-        .bind(peer)
-        .bind(service)
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok((grant_row(&row)?, true))
+    Ok((current().fetch_one(&mut **tx).await?, true))
 }
 
-fn grant_row(row: &sqlx::sqlite::SqliteRow) -> Result<Grant> {
-    Ok(Grant {
-        peer_id: row.try_get("peer_id")?,
-        service_id: row.try_get("service_id")?,
-        pairing_id: row.try_get("pairing_id")?,
-        target_generation: row.try_get("target_generation")?,
-        grant_generation: row.try_get("grant_generation")?,
-        enabled: row.try_get("enabled")?,
-        share_link_id: row.try_get("share_link_id")?,
-        expires_at: row.try_get("expires_at")?,
-    })
-}
 pub(super) async fn authorized_service(
     pool: &SqlitePool,
     peer: &str,
     service: &str,
 ) -> Result<(sqlx::sqlite::SqliteRow, Grant)> {
-    let pairing = require_pair(pool, peer).await?;
+    let (pairing, _) = require_pair(pool, peer).await?;
     let row = sqlx::query(
-        "SELECT s.target_generation AS current_generation, s.link_mode, s.parallel, s.program, s.adapter, g.*
+        "SELECT s.target_generation AS current_generation, s.enabled AS provider_enabled, s.link_mode, s.parallel, s.program, s.adapter, g.*
          FROM services s LEFT JOIN grant_status g ON g.service_id=s.id AND g.peer_id=?
          WHERE s.id=?",
     )
@@ -254,7 +235,7 @@ pub(super) async fn authorized_service(
         ));
     }
     let generation: i64 = row.try_get("current_generation")?;
-    let grant = grant_row(&row)?;
+    let grant = Grant::from_row(&row)?;
     if !grant.enabled {
         return Err(CoreError::new(
             "GRANT_REQUIRED",
@@ -266,6 +247,9 @@ pub(super) async fn authorized_service(
             "GRANT_STALE",
             "The target or pairing changed. Grant access again",
         ));
+    }
+    if !row.try_get::<bool, _>("provider_enabled")? {
+        return Err(CoreError::provider_disabled());
     }
     Ok((row, grant))
 }

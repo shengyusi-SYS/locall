@@ -1,6 +1,7 @@
 import { createContext, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient, type QueryFilters } from '@tanstack/react-query';
 import { api, read } from './api/client';
+import { replaceSnapshot } from './api/queries';
 import type { components } from './api/schema';
 
 type SessionStatus = components['schemas']['SessionStatus'];
@@ -33,9 +34,9 @@ export function captureLaunchContext(): LaunchContext | undefined {
 export function useManagementSession(launch?: LaunchContext) {
   const client = useQueryClient();
   const [incoming, setIncoming] = useState(launch);
-  const session = useQuery({ queryKey: sessionKey, queryFn: () => {
+  const session = useQuery({ queryKey: sessionKey, queryFn: ({ signal }) => {
     const token = localSessionToken();
-    return token ? read(api.POST('/api/v1/session/local', { body: { token } })) : read(api.GET('/api/v1/session'));
+    return token ? read(api.POST('/api/v1/session/local', { body: { token }, signal })) : read(api.GET('/api/v1/session', { signal }));
   }, retry: false });
   const authenticated = session.data?.authenticated;
   useEffect(() => {
@@ -48,8 +49,8 @@ export function useManagementSession(launch?: LaunchContext) {
       setIncoming(context);
       void client.invalidateQueries({ queryKey: sessionKey });
     };
-    const expired = () => {
-      client.setQueryData(sessionKey, signedOut);
+    const expired = async () => {
+      await replaceSnapshot(client, sessionKey, signedOut);
       if (localSessionToken()) void client.invalidateQueries({ queryKey: sessionKey });
     };
     const refresh = () => { void client.invalidateQueries(); };
@@ -69,8 +70,8 @@ export function useSessionChange(request: () => Promise<SessionStatus | void>, d
   const client = useQueryClient();
   return useMutation({
     mutationFn: request,
-    onSuccess: (status) => {
-      client.setQueryData(sessionKey, status ?? signedOut);
+    onSuccess: async (status) => {
+      await replaceSnapshot(client, sessionKey, status ?? signedOut);
       done?.();
     },
   });

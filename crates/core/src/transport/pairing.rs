@@ -9,7 +9,10 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use super::{CONNECT_WAIT, Hint, TransportRuntime};
+use super::{
+    CONNECT_WAIT, Hint, TransportRuntime,
+    control::{device_request, incompatible},
+};
 use crate::{
     CoreError, CreatedInvitation, InvitationPayload, Node, Pairing, PairingState, PairingWindow,
     Result,
@@ -71,10 +74,6 @@ fn unavailable() -> CoreError {
         "PEER_UNAVAILABLE",
         "Open pairing on the other device and try again",
     )
-}
-
-fn incompatible() -> CoreError {
-    CoreError::new("VERSION_UNSUPPORTED", "Incompatible device protocol")
 }
 
 pub(super) fn route(
@@ -170,14 +169,13 @@ impl Node {
             return Err(CoreError::invalid("Use an invitation from another device"));
         }
         let runtime = self.transport().await?;
-        timeout(CONNECT_WAIT, async {
+        device_request(async {
             let connection = runtime
                 .connection_via(self, &peer, Some(Hint::Invitation(&payload.endpoint)))
                 .await?;
             runtime.redeem(self, &connection, payload).await
         })
         .await
-        .map_err(|_| CoreError::new("CONNECT_TIMEOUT", "Device request timed out"))?
     }
 
     pub async fn pair_nearby(&self, peer: &str) -> Result<Pairing> {

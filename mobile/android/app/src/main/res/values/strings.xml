@@ -7,6 +7,7 @@
     <string name="forwarding_channel">Port forwarding</string>
     <string name="forwarding_title">Locall forwarding</string>
     <string name="forwarding_running">Forwarding ports</string>
+    <string name="forwarding_waiting">Waiting for an allowed network</string>
     <string name="forwarding_retry">Couldn’t start forwarding. Retrying…</string>
     <string name="forwarding_starting">Starting forwarding…</string>
     <string name="forwarding_stop">Stop forwarding</string>

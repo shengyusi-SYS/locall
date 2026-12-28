@@ -20,6 +20,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
+      - name: Match release tag to the workspace version
+        run: |
+          version=$(bun scripts/version.ts)
+          if [[ "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Release tag $GITHUB_REF_NAME must match workspace version $version"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -165,12 +172,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            docs/releases
+      - uses: oven-sh/setup-bun@v2
       - uses: actions/download-artifact@v8
         with:
           pattern: package-*
           merge-multiple: true
           path: packages
-      - name: Prepare installers, portable archives and checksums
+      - name: Prepare installers and portable archives
         run: |
           mkdir release
           mv packages/Locall-Setup-*-windows-x64.exe release/Locall-windows-x64.exe
@@ -179,16 +193,8 @@ jobs:
           mv packages/locall_*_amd64.deb release/Locall-linux-x64.deb
           mv packages/locall_*_arm64.deb release/Locall-linux-arm64.deb
           mv packages/Locall-android-arm64.apk packages/locall-daemon-*.tar.gz packages/locall-daemon-*.zip release/
-          cd release
-          sha256sum -- * > SHA256SUMS
-      - name: Publish GitHub Release
+      - name: Publish or complete GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          flags=()
-          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Locall $TAG" --generate-notes "${flags[@]}" \
-            --notes '[Installation](https://locall.eztools.fun/en/#start) · [安装说明](https://locall.eztools.fun/#start)' \
-            release/*
+          GH_REPO: ${{ github.repository }}
+        run: bun scripts/publish.ts

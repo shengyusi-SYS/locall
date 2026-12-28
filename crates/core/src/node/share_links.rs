@@ -10,7 +10,7 @@ use crate::{
     CoreError, CreateShareLink, CreatedShareLink, InvitationPayload, RemoteService, Result,
     RuntimeState, ShareClaim, ShareLink, model::now_ms,
 };
-use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
+use sqlx::{FromRow, Row, SqliteConnection, sqlite::SqliteRow};
 
 pub const SHARE_LINK_PREFIX: &str = "locall://invite/share/";
 
@@ -20,6 +20,59 @@ pub fn decode_share_link(text: &str) -> Result<InvitationPayload> {
 
 fn invalid() -> CoreError {
     CoreError::new("SHARE_INVALID", "Invalid service link")
+}
+
+#[derive(FromRow)]
+struct LinkTerms {
+    expires_at: Option<i64>,
+    ended: bool,
+    claim_until: i64,
+    closed: bool,
+    max_devices: u32,
+}
+
+enum LinkStatus {
+    Expired,
+    Ended,
+    ClaimExpired,
+    Closed,
+    Full,
+    Open,
+}
+
+impl LinkTerms {
+    fn status(&self, now: i64, taken: u32) -> LinkStatus {
+        if self.expires_at.is_some_and(|at| at <= now) {
+            LinkStatus::Expired
+        } else if self.ended {
+            LinkStatus::Ended
+        } else if self.claim_until <= now {
+            LinkStatus::ClaimExpired
+        } else if self.closed {
+            LinkStatus::Closed
+        } else if taken >= self.max_devices {
+            LinkStatus::Full
+        } else {
+            LinkStatus::Open
+        }
+    }
+}
+
+impl LinkStatus {
+    // An existing grant keeps its own expiry. Closing claims affects new devices only.
+    fn check(self, authorized: bool, claimed: bool) -> Result<()> {
+        let (code, message) = match self {
+            Self::Expired => ("SHARE_EXPIRED", "This share has expired"),
+            Self::Ended => ("SHARE_ENDED", "This share has ended"),
+            _ if authorized => return Ok(()),
+            _ if claimed => ("SHARE_REVOKED", "Access to this share was revoked"),
+            Self::ClaimExpired => ("SHARE_EXPIRED", "This share link has expired"),
+            Self::Closed => ("SHARE_CLOSED", "This link is closed to new devices"),
+            Self::Full => ("SHARE_FULL", "This share link has reached its device limit"),
+            Self::Open => return Ok(()),
+        };
+        Err(CoreError::new(code, message))
+    }
 }
 
 impl Node {
@@ -94,35 +147,24 @@ impl Node {
                 let mut links = Vec::<ShareLink>::new();
                 let now = now_ms();
                 for row in rows {
-                    let id: String = row.try_get("id")?;
+                    let id: &str = row.try_get("id")?;
                     if links.last().is_none_or(|link| link.id != id) {
-                        let expires_at: Option<i64> = row.try_get("expires_at")?;
-                        let ended = row.try_get::<bool, _>("ended")?
-                            || expires_at.is_some_and(|at| at <= now);
-                        let claim_until = row.try_get("claim_until")?;
-                        links.push(ShareLink {
-                            id,
-                            service_id: row.try_get("service_id")?,
-                            service_name: row.try_get("service_name")?,
-                            max_devices: row.try_get("max_devices")?,
-                            created_at: row.try_get("created_at")?,
-                            claim_until,
-                            expires_at,
-                            closed: ended || claim_until <= now || row.try_get("closed")?,
-                            ended,
-                            claims: Vec::new(),
-                        });
+                        links.push(ShareLink::from_row(&row)?);
                     }
-                    if let Some(peer_id) = row.try_get("peer_id")? {
-                        let link = links.last_mut().unwrap();
-                        link.claims.push(ShareClaim {
-                            peer_id,
-                            name: row.try_get("name")?,
-                            claimed_at: row.try_get("claimed_at")?,
-                            active: row.try_get("active")?,
-                        });
-                        link.closed |= link.claims.len() >= link.max_devices as usize;
+                    if row.try_get::<Option<&str>, _>("peer_id")?.is_some() {
+                        links.last_mut().unwrap().claims.push(ShareClaim::from_row(&row)?);
                     }
+                }
+                for link in &mut links {
+                    let status = LinkTerms {
+                        expires_at: link.expires_at,
+                        ended: link.ended,
+                        claim_until: link.claim_until,
+                        closed: link.closed,
+                        max_devices: link.max_devices,
+                    }.status(now, link.claims.len() as u32);
+                    link.ended = matches!(status, LinkStatus::Expired | LinkStatus::Ended);
+                    link.closed = !matches!(status, LinkStatus::Open);
                 }
                 Ok(links)
             })
@@ -140,9 +182,8 @@ impl Node {
         self.execute(move |state| {
             Box::pin(async move {
                 let access = state.share_access(&peer, &id, &token).await?;
-                let service = state
-                    .published_service(&access.service, access.expires_at)
-                    .await?;
+                let service = super::services::read_service(&state.pool, &access.service).await?;
+                let service = state.published_service(service, access.expires_at).await?;
                 Ok((service, access.authorized))
             })
         })
@@ -230,35 +271,35 @@ impl Node {
     async fn withdraw_link_grants(&self, id: &str, peer: Option<String>) -> Result<()> {
         let id = id.to_owned();
         let node = self.clone();
-        let tasks = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let mut tx = state.pool.begin().await?;
-                    let exists = match &peer {
-                        Some(peer) => sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM share_claims WHERE link_id=? AND peer_id=?)",
-                        )
-                        .bind(&id)
-                        .bind(peer)
-                        .fetch_one(&mut *tx)
-                        .await?,
-                        None => sqlx::query("UPDATE share_links SET ended=1 WHERE id=?")
+        self.execute_and_drain(move |state| {
+            Box::pin(async move {
+                let mut tx = state.pool.begin().await?;
+                let exists = match &peer {
+                    Some(peer) => sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM share_claims WHERE link_id=? AND peer_id=?)",
+                    )
+                    .bind(&id)
+                    .bind(peer)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                    None => {
+                        sqlx::query("UPDATE share_links SET ended=1 WHERE id=?")
                             .bind(&id)
                             .execute(&mut *tx)
                             .await?
-                            .rows_affected() > 0,
-                    };
-                    if !exists {
-                        return Err(CoreError::not_found());
+                            .rows_affected()
+                            > 0
                     }
-                    let withdrawn = withdraw_claims(&mut tx, &id, peer.as_deref()).await?;
-                    state.commit(tx).await?;
-                    Ok(state.stop_grants(&node, withdrawn))
-                })
+                };
+                if !exists {
+                    return Err(CoreError::not_found());
+                }
+                let withdrawn = withdraw_claims(&mut tx, &id, peer.as_deref()).await?;
+                state.commit(tx).await?;
+                Ok(((), state.stop_grants(&node, withdrawn)))
             })
-            .await?;
-        drain(tasks).await;
-        Ok(())
+        })
+        .await
     }
 }
 
@@ -306,7 +347,7 @@ struct LinkAccess {
 impl State {
     async fn share_access(&self, peer: &str, id: &str, token: &str) -> Result<LinkAccess> {
         let row = sqlx::query(
-            "SELECT s.*, l.claim_until, l.closed, l.ended, l.max_devices, l.expires_at AS deadline,
+            "SELECT s.*, l.claim_until, l.closed, l.ended, l.max_devices, l.expires_at,
                     (SELECT count(*) FROM share_claims WHERE link_id=l.id) AS taken,
                     EXISTS(SELECT 1 FROM share_claims WHERE link_id=l.id AND peer_id=?1) AS claimed,
                     g.enabled AS authorized, g.expires_at AS current_expiry
@@ -315,48 +356,21 @@ impl State {
              WHERE l.id=?2 AND l.token_hash=?3"
         ).bind(peer).bind(id).bind(blake3::hash(token.as_bytes()).to_hex().to_string())
             .fetch_optional(&self.pool).await?.ok_or_else(invalid)?;
-        let now = now_ms();
-        let expires_at: Option<i64> = row.try_get("deadline")?;
-        if expires_at.is_some_and(|at| at <= now) {
-            return Err(CoreError::new("SHARE_EXPIRED", "This share has expired"));
-        }
-        if row.try_get("ended")? {
-            return Err(CoreError::new("SHARE_ENDED", "This share has ended"));
-        }
+        let terms = LinkTerms::from_row(&row)?;
         let authorized = row
             .try_get::<Option<bool>, _>("authorized")?
             .unwrap_or(false);
-        if !authorized {
-            if row.try_get("claimed")? {
-                return Err(CoreError::new(
-                    "SHARE_REVOKED",
-                    "Access to this share was revoked",
-                ));
-            }
-            if row.try_get::<i64, _>("claim_until")? <= now {
-                return Err(CoreError::new(
-                    "SHARE_EXPIRED",
-                    "This share link has expired",
-                ));
-            }
-            if row.try_get("closed")? {
-                return Err(CoreError::new(
-                    "SHARE_CLOSED",
-                    "This link is closed to new devices",
-                ));
-            }
-            if row.try_get::<i64, _>("taken")? >= row.try_get::<i64, _>("max_devices")? {
-                return Err(CoreError::new(
-                    "SHARE_FULL",
-                    "This share link has reached its device limit",
-                ));
-            }
+        terms
+            .status(now_ms(), row.try_get("taken")?)
+            .check(authorized, row.try_get("claimed")?)?;
+        if !row.try_get::<bool, _>("enabled")? {
+            return Err(CoreError::provider_disabled());
         }
         Ok(LinkAccess {
             expires_at: if authorized {
                 row.try_get("current_expiry")?
             } else {
-                expires_at
+                terms.expires_at
             },
             service: row,
             authorized,

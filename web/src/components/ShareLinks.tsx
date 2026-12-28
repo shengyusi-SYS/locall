@@ -58,7 +58,8 @@ export function ShareLinks({ serviceId }: { serviceId: string }) {
       {active.map((link) => {
         const { title, timing } = shareLinkStatus(link);
         const group = link.max_devices > 1;
-        const count = link.claims.filter((claim) => claim.active).length;
+        const claims = deviceLabels(link.claims);
+        const recipients = claims.filter(({ device }) => device.active).map(({ label }) => label);
         const path = { link_id: link.id };
         return <Accordion.Item key={link.id} value={link.id}>
           <Accordion.Control icon={<IconLink size={18} />}>
@@ -69,7 +70,7 @@ export function ShareLinks({ serviceId }: { serviceId: string }) {
           </Accordion.Control>
           <Accordion.Panel>
             <Stack gap="sm">
-              {group && deviceLabels(link.claims).map(({ device: claim, value: peer_id, label }) =>
+              {group && claims.map(({ device: claim, value: peer_id, label }) =>
                 <Group key={peer_id} gap="xs" wrap="nowrap" justify="space-between">
                   <div className="row-content">
                     <Text size="sm" fw={500}>{label}</Text>
@@ -83,10 +84,10 @@ export function ShareLinks({ serviceId }: { serviceId: string }) {
                 </Group>)}
               <Group gap="xs" justify="flex-end">
                 <StopClaims link={link} confirm={confirm} />
-                {(!group || count > 0) && <Button variant="subtle" color="red" onClick={() => confirm({
+                {(!group || recipients.length > 0) && <Button variant="subtle" color="red" onClick={() => confirm({
                   title: t('sharing.endTitle'), label: t('sharing.end'),
-                  description: !count ? t('sharing.endLink') : group ? t('sharing.endGroup', { count })
-                    : t('sharing.endDevice', { device: link.claims[0].name }),
+                  description: recipients.length ? t('sharing.endDevice', { device: recipients.join(t('common.separator')) })
+                    : t('sharing.endLink'),
                   action: () => read(api.DELETE('/api/v1/share-links/{link_id}', { params: { path } })),
                 })}>{t('sharing.end')}</Button>}
               </Group>

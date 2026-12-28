@@ -22,6 +22,21 @@ impl CoreError {
     pub(crate) fn port_in_use() -> Self {
         Self::new("PORT_IN_USE", "Local port already in use")
     }
+    pub(crate) fn provider_disabled() -> Self {
+        Self::new("PROVIDER_DISABLED", "The provider disabled this service")
+    }
+    pub(crate) fn service_disabled() -> Self {
+        Self::new(
+            "SERVICE_DISABLED",
+            "Enable this service on this device first",
+        )
+    }
+    pub(crate) fn endpoint_changed() -> Self {
+        Self::new(
+            "ENDPOINT_CHANGED",
+            "The shared target changed. Reconnect to the service",
+        )
+    }
     pub fn not_found() -> Self {
         Self::new("NOT_FOUND", "Item not found")
     }

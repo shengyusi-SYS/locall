@@ -1,5 +1,7 @@
 //! Runtime observations and per-peer work coalescing. QUIC owns transport liveness.
 
+mod directory;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -9,13 +11,14 @@ use std::{
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use iroh::endpoint::{Connection, PathId};
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, Semaphore},
     time::Instant,
 };
 
-use crate::{CoreError, LinkEnd, PeerConnection, PeerConnectionState, model::now_ms};
+use crate::{CoreError, DeviceLabel, LinkEnd, PeerConnection, PeerConnectionState, model::now_ms};
 
 use super::{
+    TransportRuntime,
     links::{History, Reading},
     tcp::{TcpPeer, TcpSubscription},
 };
@@ -39,6 +42,7 @@ pub(super) fn backoff() -> ExponentialBackoff {
 pub(super) struct Peers {
     network: crate::network::Network,
     items: Mutex<HashMap<String, Arc<Peer>>>,
+    directory_slots: Semaphore,
     pub wake: Notify,
 }
 
@@ -46,10 +50,13 @@ pub(super) struct Peer {
     pub network: crate::network::Network,
     pub dial: Mutex<()>,
     pub pairing: Mutex<()>,
-    pub refresh: Arc<Mutex<()>>,
+    refresh: Arc<Mutex<DirectoryRefresh>>,
     pub tcp: Arc<TcpPeer>,
     state: Mutex<Observation>,
 }
+
+/// Only callers already waiting for this refresh can reuse its result.
+type DirectoryRefresh = Option<(Instant, crate::Result<()>)>;
 
 struct Observation {
     connections: Vec<Connection>,
@@ -111,11 +118,30 @@ impl Observation {
     }
 }
 
+impl TransportRuntime {
+    pub(crate) async fn peer_connections(
+        &self,
+        devices: &[DeviceLabel],
+        wanted: &HashSet<String>,
+    ) -> Vec<PeerConnection> {
+        let mut result = Vec::with_capacity(devices.len());
+        for device in devices {
+            let peer = self.peers.get(&device.peer_id).await;
+            result.push(
+                peer.view(device.peer_id.clone(), wanted.contains(&device.peer_id))
+                    .await,
+            );
+        }
+        result
+    }
+}
+
 impl Peers {
     pub(super) fn new(network: crate::network::Network) -> Self {
         Self {
             network,
             items: Mutex::default(),
+            directory_slots: Semaphore::new(8),
             wake: Notify::new(),
         }
     }
@@ -127,20 +153,26 @@ impl Peers {
                 let state = peer.state.lock().await;
                 let mut history = state.history.snapshot();
                 if let Some(connection) = state.current() {
-                    history.open_paths = super::links::open_paths(connection, None, |p, _| {
-                        Some((p.is_selected(), false, None))
-                    });
+                    history.open_paths = super::links::open_paths(
+                        connection,
+                        |addr| peer.tcp.socket_addrs(addr),
+                        |p, _| Some((p.is_selected(), false, None)),
+                    );
                 }
+                peer.tcp.describe(&mut history);
                 history
             }
             None => History::default().snapshot(),
         }
     }
 
-    pub(super) async fn describe_tcp(&self, id: &str, history: &mut crate::LinkHistory) {
-        if let Some(peer) = self.items.lock().await.get(id) {
-            peer.tcp.describe(&self.network, history);
-        }
+    pub(super) async fn tcp_state(&self, id: &str, now: i64) -> crate::TcpCarrierState {
+        self.items
+            .lock()
+            .await
+            .get(id)
+            .map(|peer| peer.tcp.state(now))
+            .unwrap_or_default()
     }
 
     pub async fn get(&self, id: &str) -> Arc<Peer> {
@@ -158,7 +190,7 @@ impl Peers {
             .await
             .values()
             .filter(|peer| peer.tcp.active())
-            .map(|peer| peer.tcp.subscribe())
+            .map(|peer| peer.tcp.retain())
             .collect()
     }
 
@@ -173,8 +205,6 @@ impl Peers {
         for peer in peers {
             if network_changed {
                 peer.tcp.invalidate();
-            } else {
-                peer.tcp.retry_now();
             }
             let mut state = peer.state.lock().await;
             if state.next_refresh.is_some() {
@@ -198,7 +228,7 @@ impl Peers {
     }
 
     // A directory notification must not create peers or dial former recipients.
-    pub(super) async fn connected_peers(&self, peer: Option<&str>) -> Vec<Connection> {
+    async fn connected_peers(&self, peer: Option<&str>) -> Vec<Connection> {
         let candidates: Vec<_> = {
             let items = self.items.lock().await;
             match peer {
@@ -235,7 +265,7 @@ impl Peers {
         result
     }
 
-    pub async fn expire_idle(&self, protected: &HashSet<String>, known: &HashSet<String>) {
+    async fn expire_idle(&self, protected: &HashSet<String>, known: &HashSet<String>) {
         for (id, peer) in self.snapshot().await {
             let mut state = peer.state.lock().await;
             if !protected.contains(&id) && state.activity.elapsed() >= IDLE_LEASE {
@@ -334,12 +364,13 @@ impl Peer {
         state.observe(self, None);
     }
 
-    pub async fn invalidate(&self) {
-        let _refresh = self.refresh.lock().await;
+    pub(super) async fn invalidate_directory(&self) {
+        let mut refresh = self.refresh.lock().await;
+        *refresh = None;
         self.state.lock().await.next_refresh = Some(Instant::now());
     }
 
-    pub async fn refresh_due(&self) -> bool {
+    async fn refresh_due(&self) -> bool {
         self.state
             .lock()
             .await
@@ -347,7 +378,7 @@ impl Peer {
             .is_some_and(|next| next <= Instant::now())
     }
 
-    pub async fn refreshed(&self, error: Option<&CoreError>, elapsed: Duration) {
+    async fn refreshed(&self, error: Option<&CoreError>, elapsed: Duration) {
         let mut state = self.state.lock().await;
         state.directory_ready = error.is_none();
         state.idle_released_at = None;
@@ -380,7 +411,7 @@ impl Peer {
         state.observe(self, None);
     }
 
-    pub async fn view(&self, id: String, wanted: bool) -> PeerConnection {
+    async fn view(&self, id: String, wanted: bool) -> PeerConnection {
         let state = self.state.lock().await;
         let connection = state.current();
         let failed = state.last_error.as_ref().is_some_and(is_network_error);
@@ -393,9 +424,7 @@ impl Peer {
             }
         } else if dialing && state.last_seen_at.is_none() {
             PeerConnectionState::Connecting
-        } else if dialing {
-            PeerConnectionState::Reconnecting
-        } else if wanted && (state.last_seen_at.is_some() || failed) {
+        } else if dialing || (wanted && (state.last_seen_at.is_some() || failed)) {
             PeerConnectionState::Reconnecting
         } else {
             PeerConnectionState::Disconnected

@@ -10,7 +10,7 @@ use std::{
 use iroh::endpoint::{Connection, PathId, QuicTransportConfig, RttEstimator, VarInt};
 use noq::congestion::{Bbr3Config, Controller, ControllerFactory, ControllerMetrics, CubicConfig};
 
-use crate::{ConnectionPath, SendProfile, TransportSettings};
+use crate::{ConnectionPath, SendProfile, SenderProfiles, TransportSettings};
 
 mod brutal;
 
@@ -25,20 +25,21 @@ pub(super) fn quic_config(settings: TransportSettings) -> QuicTransportConfig {
         .receive_window(window(settings.receive_window_mib))
         .send_window(bytes(settings.send_window_mib))
         .datagram_send_buffer_size(DATAGRAM_BUFFER)
-        .congestion_controller_factory(Arc::new(Factory(settings.negotiate(0))))
+        .congestion_controller_factory(Arc::new(Factory(settings.negotiate(0).udp)))
         .build()
 }
 
-impl SendProfile {
+impl SenderProfiles {
     pub(super) fn activate(
         self,
         connection: &Connection,
         members: &[PathId],
         path: ConnectionPath,
-    ) -> Option<Self> {
-        let sender = match self {
-            Self::Brutal { .. } if path != ConnectionPath::Direct => Self::Cubic,
-            sender => sender,
+    ) -> Option<SendProfile> {
+        let sender = match path {
+            ConnectionPath::Tcp => self.tcp,
+            ConnectionPath::Relay => self.relay,
+            ConnectionPath::Direct => self.udp,
         };
         for &id in members {
             let state = connection

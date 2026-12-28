@@ -1,9 +1,9 @@
-//! Each enabled entry owns its accept task. Only that task can admit a new
+//! Each listening entry owns its accept task. Only that task can admit a new
 //! flow or report an error for this binding, including after a port change.
 
 use super::{
     Node,
-    runtime::{State, StoppingTasks},
+    runtime::{FlowScope, State, StoppingTasks},
 };
 use crate::{
     CoreError, Entry, EntryStatus, Protocol, Result, RuntimeState, adapter::discovery::Publication,
@@ -21,7 +21,8 @@ pub(super) struct ActiveListener {
     binding: Arc<Entry>,
     task: AbortOnDropHandle<()>,
     last_error: Option<CoreError>,
-    publication: Option<Publication>,
+    // Only the primary listener of a discoverable app holds an mDNS registration.
+    publication: Option<Box<Publication>>,
 }
 
 pub(super) enum Socket {
@@ -62,7 +63,7 @@ pub(super) fn bind(protocol: Protocol, address: impl ToSocketAddrs) -> Result<So
 
 impl Listener {
     pub(super) fn published(&self) -> bool {
-        matches!(self, Self::Listening(a) if a.publication.as_ref().is_some_and(Publication::active) && !a.task.is_finished())
+        matches!(self, Self::Listening(a) if a.publication.as_deref().is_some_and(Publication::active) && !a.task.is_finished())
     }
 
     pub(super) fn publish(&mut self, name: &str, kind: &str) {
@@ -70,7 +71,7 @@ impl Listener {
             if let Some(publication) = &mut a.publication {
                 publication.refresh();
             } else if let Ok(address) = a.binding.listen_addr.parse() {
-                a.publication = Publication::new(kind, name, address).ok();
+                a.publication = Publication::new(kind, name, address).ok().map(Box::new);
             }
         }
     }
@@ -126,7 +127,7 @@ impl Listener {
 
 impl State {
     pub(super) fn listen(&mut self, node: &Node, entry: &mut Entry, reserved: Option<Socket>) {
-        if !entry.enabled || *self.runtime.borrow() != RuntimeState::Running {
+        if !entry.can_listen() || *self.runtime.borrow() != RuntimeState::Running {
             entry.status = EntryStatus::Stopped;
             entry.last_error = None;
             return;
@@ -145,7 +146,7 @@ impl State {
     }
 
     pub(super) fn stop_entry(&mut self, id: &str) -> StoppingTasks {
-        let mut tasks = self.collect_flows(None, None, Some(id));
+        let mut tasks = self.stop_flows(FlowScope::Entry(id));
         self.stop_listener(id, &mut tasks);
         tasks
     }
@@ -162,16 +163,16 @@ impl State {
 impl Node {
     // The existing peer maintenance pass retries failed listeners. It already
     // loads these entries to decide which connections to maintain.
-    pub(crate) async fn listening_entries(&self) -> Result<Vec<Entry>> {
+    pub(crate) async fn listening_entries(
+        &self,
+        runtime: &crate::transport::TransportRuntime,
+    ) -> Result<Vec<Entry>> {
         let node = self.clone();
-        let available = self.service_availability().await;
-        let (entries, tasks) = self
-            .execute(move |state| {
-                Box::pin(async move { state.restore_entries(&node, &available).await })
-            })
-            .await?;
-        super::runtime::drain(tasks).await;
-        Ok(entries)
+        let available = runtime.service_availability().await;
+        self.execute_and_drain(move |state| {
+            Box::pin(async move { state.restore_entries(&node, &available, None).await })
+        })
+        .await
     }
 
     pub(crate) async fn clear_peer_connection_errors(&self, peer: &str) -> Result<()> {
@@ -234,16 +235,10 @@ async fn accept(node: Node, entry: Arc<Entry>, socket: TcpListener) {
         let forwarder = runtime.clone();
         let target = entry.clone();
         let local = node.clone();
-        let forward = async move {
-            let result = forwarder.forward_outgoing(&local, &target, tcp).await;
-            if let Err(error) = &result {
-                local.record_entry_error(&target, Some(error.clone())).await;
-            }
-            result
-        };
-        if let Err(error) = node.spawn_outgoing_flow(entry.clone(), forward).await {
-            node.record_entry_error(&entry, Some(error)).await;
-        }
+        node.spawn_outgoing_flow(&entry, async move {
+            forwarder.forward_outgoing(&local, &target, tcp).await
+        })
+        .await;
     }
 }
 
@@ -296,19 +291,12 @@ impl Node {
             let forwarder = runtime.clone();
             let reply = socket.clone();
             let task = async move {
-                let result = forwarder
+                forwarder
                     .forward_udp(&local, &target, reply, source, rx, first)
-                    .await;
-                if let Err(error) = &result {
-                    local.record_entry_error(&target, Some(error.clone())).await;
-                }
-                result
+                    .await
             };
-            match self.spawn_outgoing_flow(entry.clone(), task).await {
-                Ok(()) => {
-                    senders.insert(source, tx);
-                }
-                Err(error) => self.record_entry_error(&entry, Some(error)).await,
+            if self.spawn_outgoing_flow(&entry, task).await {
+                senders.insert(source, tx);
             }
         }
     }

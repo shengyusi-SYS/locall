@@ -1,5 +1,9 @@
 //! Packet I/O shared by extra UDP sockets and length-delimited TCP carriers.
 //! Each registered socket has one opaque address pair for its lifetime.
+mod queue;
+mod socket_stats;
+
+use queue::SendQueue;
 use std::{
     collections::{HashMap, hash_map::Entry},
     future::Future,
@@ -9,17 +13,21 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use super::tcp::{TcpPeer, TcpSubscription};
+use super::{
+    Peer,
+    tcp::{Channel, TcpSubscription},
+};
 use crate::network::Network;
+use backon::{ExponentialBuilder, Retryable};
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::transports::{
     Addr, CustomAddr, CustomEndpoint, CustomSender, CustomTransport, DefaultPathSelector,
-    PathSelection, PathSelectionContext, PathSelector, RecvInfo, Transmit,
+    PathError, PathSelection, PathSelectionContext, PathSelector, RecvInfo, Transmit,
 };
 use iroh::{
     EndpointId, TransportAddr,
-    endpoint::{Builder, Connection},
+    endpoint::{Builder, Connection, PathId},
 };
 use n0_watcher::{Direct, Watchable};
 use noq_udp::RecvMeta;
@@ -66,6 +74,7 @@ pub(super) fn kind(addr: &CustomAddr) -> Option<crate::ConnectionPath> {
 pub(super) enum Origin {
     Punch,
     Dial,
+    Advertised,
     Listener,
     Parallel,
 }
@@ -80,8 +89,26 @@ pub(super) struct SocketPath {
 }
 
 impl SocketPath {
+    /// A fresh QUIC connection may not yet have received spare connection IDs.
+    /// The caller's validation deadline also bounds these retries.
+    pub(super) async fn open(&self, conn: &Connection) -> Result<PathId, PathError> {
+        (|| conn.open_custom_path(self.local.clone(), self.remote.clone()))
+            .retry(
+                ExponentialBuilder::default()
+                    .with_min_delay(std::time::Duration::from_millis(20))
+                    .with_max_delay(std::time::Duration::from_millis(500))
+                    .with_max_times(10),
+            )
+            .when(|e| *e == PathError::RemoteCidsExhausted && conn.close_reason().is_none())
+            .await
+    }
+
     pub(super) fn tcp(stream: &TcpStream, origin: Origin) -> io::Result<Self> {
         stream.set_nodelay(true)?;
+        // Keep control traffic and path changes from queuing behind megabytes
+        // of unsent data, without capping TCP's in-flight window.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _ = socket2::SockRef::from(stream).set_tcp_notsent_lowat(16 * 1024);
         Ok(Self::new(
             TCP_ID,
             stream.local_addr()?,
@@ -145,8 +172,9 @@ struct CarrierState {
 #[derive(Debug)]
 struct Route {
     path: SocketPath,
-    outgoing: mpsc::Sender<Bytes>,
-    authenticated: Option<oneshot::Sender<EndpointId>>,
+    outgoing: Arc<SendQueue>,
+    tcp: Option<socket2::Socket>,
+    authenticated: Option<oneshot::Sender<(EndpointId, Arc<Channel>)>>,
     owner: Option<EndpointId>,
     stop: CancellationToken,
 }
@@ -182,34 +210,36 @@ impl Carrier {
 
     /// Bind a fresh socket to a peer only after iroh authenticated that peer
     /// over a matching path. The first clear-text node ID is merely a hint.
-    pub(super) fn retain_control(
-        &self,
-        conn: &Connection,
-        peer: &TcpPeer,
-    ) -> Option<TcpSubscription> {
+    pub(super) fn retain_control(&self, conn: &Connection, peer: &Peer) -> Option<TcpSubscription> {
         let id = conn.remote_id();
         for path in conn.paths().iter() {
             let TransportAddr::Custom(remote) = path.remote_addr() else {
                 continue;
             };
-            let mut routes = self.state.routes.lock().unwrap();
-            let Some(route) = routes.get_mut(remote) else {
-                continue;
+            let pending = {
+                let mut routes = self.state.routes.lock().unwrap();
+                let Some(route) = routes.get_mut(remote) else {
+                    continue;
+                };
+                route.authenticated.take().map(|sender| {
+                    route.owner = Some(id);
+                    (sender, route.path.clone())
+                })
             };
-            if !matches!(route.path.origin, Origin::Listener | Origin::Dial) {
-                continue;
-            }
-            let hold = peer.subscribe();
-            if let Some(authenticated) = route.authenticated.take() {
-                authenticated.send(id).ok()?;
-                route.owner = Some(id);
-                peer.publish(route.path.clone());
-            }
-            if route.owner == Some(id) {
-                return Some(hold);
+            if let Some((authenticated, socket)) = pending {
+                let mut token = [0; 16];
+                conn.export_keying_material(
+                    &mut token,
+                    b"locall TCP bootstrap",
+                    path.id().to_string().as_bytes(),
+                )
+                .ok()?;
+                peer.tcp
+                    .publish_bootstrap(&peer.network, socket, token, id, authenticated);
             }
         }
-        None
+        let mut hold = peer.tcp.subscribe();
+        (!hold.track(conn).is_empty()).then_some(hold)
     }
 
     pub(super) fn path(&self, remote: &CustomAddr) -> Option<SocketPath> {
@@ -219,6 +249,33 @@ impl Carrier {
             .unwrap()
             .get(remote)
             .map(|r| r.path.clone())
+    }
+
+    pub(super) fn socket_addrs(&self, remote: &CustomAddr) -> Option<(SocketAddr, SocketAddr)> {
+        self.state
+            .routes
+            .lock()
+            .unwrap()
+            .get(remote)
+            .map(|r| (r.path.local_addr, r.path.peer_addr))
+    }
+
+    pub(super) fn port_stats(
+        &self,
+        remote: &CustomAddr,
+    ) -> Option<(u16, u16, Option<crate::TcpCarrierStats>)> {
+        let routes = self.state.routes.lock().unwrap();
+        let route = routes.get(remote)?;
+        let tcp = (remote.id() == TCP_ID).then(|| {
+            route
+                .outgoing
+                .stats(route.tcp.as_ref().and_then(socket_stats::read))
+        });
+        Some((
+            route.path.local_addr.port(),
+            route.path.peer_addr.port(),
+            tcp,
+        ))
     }
 
     pub(super) fn authenticated_path(
@@ -253,17 +310,22 @@ impl Carrier {
         &self,
         path: &SocketPath,
         socket: Socket,
-        authenticated: Option<oneshot::Sender<EndpointId>>,
+        authenticated: Option<oneshot::Sender<(EndpointId, Arc<Channel>)>>,
     ) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static + use<>> {
         let remote = path.remote.clone();
         let stop = CancellationToken::new();
-        let (outgoing, mut receiver) = mpsc::channel(QUEUED_PACKETS);
+        let (outgoing, mut receiver) = SendQueue::channel();
+        let tcp = match &socket {
+            Socket::Tcp(tcp) => socket2::SockRef::from(tcp).try_clone().ok(),
+            Socket::Udp(_) => None,
+        };
         match self.state.routes.lock().unwrap().entry(remote.clone()) {
             Entry::Occupied(_) => return Err(io::ErrorKind::AddrInUse.into()),
             Entry::Vacant(entry) => {
                 entry.insert(Route {
                     path: path.clone(),
-                    outgoing,
+                    outgoing: outgoing.clone(),
+                    tcp,
                     authenticated,
                     owner: None,
                     stop: stop.clone(),
@@ -281,7 +343,7 @@ impl Carrier {
             let _registration = registration;
             tokio::select! {
                 _ = stop.cancelled() => Ok(()),
-                result = socket.pump(&mut receiver, &incoming, addresses) => result,
+                result = socket.pump(&outgoing, &mut receiver, &incoming, addresses) => result,
             }
         })
     }
@@ -290,6 +352,7 @@ impl Carrier {
 impl Socket {
     async fn pump(
         self,
+        queue: &SendQueue,
         outgoing: &mut mpsc::Receiver<Bytes>,
         incoming: &mpsc::Sender<Packet>,
         addresses: RecvInfo,
@@ -348,8 +411,16 @@ impl Socket {
                     Ok(())
                 };
                 let write = async {
-                    while let Some(packet) = outgoing.recv().await {
-                        writer.send(packet).await?;
+                    let mut batch = Vec::with_capacity(queue::BATCH);
+                    while outgoing.recv_many(&mut batch, queue::BATCH).await != 0 {
+                        queue.wake();
+                        let write = async {
+                            for packet in batch.drain(..) {
+                                writer.feed(packet).await?;
+                            }
+                            SinkExt::<Bytes>::flush(&mut writer).await
+                        };
+                        queue.write(write).await?;
                     }
                     Ok(())
                 };
@@ -366,7 +437,10 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.state.routes.lock().unwrap().remove(&self.remote);
+        let route = self.state.routes.lock().unwrap().remove(&self.remote);
+        if let Some(route) = route {
+            route.outgoing.wake();
+        }
     }
 }
 
@@ -410,28 +484,47 @@ impl CustomEndpoint for CarrierEndpoint {
         metas: &mut [RecvMeta],
         recv_infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
-        let Some(buf) = bufs.first_mut() else {
-            return Poll::Ready(Ok(0));
-        };
-        let Some(packet) = ready!(self.receiver.poll_recv(cx)) else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        let len = packet.bytes.len();
-        if len > buf.len() {
+        if bufs.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        buf[..len].copy_from_slice(&packet.bytes);
-        metas[0] = RecvMeta::default();
-        metas[0].len = len;
-        metas[0].stride = len;
-        recv_infos[0] = packet.addresses;
-        Poll::Ready(Ok(1))
+        let Some(first) = ready!(self.receiver.poll_recv(cx)) else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let mut count = 0;
+        let packets =
+            std::iter::once(first).chain(std::iter::from_fn(|| self.receiver.try_recv().ok()));
+        for (buf, packet) in bufs.iter_mut().zip(packets) {
+            let len = packet.bytes.len();
+            if len > buf.len() {
+                break;
+            }
+            buf[..len].copy_from_slice(&packet.bytes);
+            metas[count] = RecvMeta::default();
+            metas[count].len = len;
+            metas[count].stride = len;
+            recv_infos[count] = packet.addresses;
+            count += 1;
+        }
+        Poll::Ready(Ok(count))
     }
 }
 
 impl CustomSender for CarrierState {
+    fn poll_writable(&self, dst: &CustomAddr, cx: &mut Context<'_>) -> Poll<()> {
+        if dst.id() == TCP_ID
+            && let Some(route) = self.routes.lock().unwrap().get(dst)
+        {
+            return route.outgoing.poll_writable(cx);
+        }
+        Poll::Ready(())
+    }
+
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        self.routes.lock().unwrap().contains_key(addr)
+        self.routes
+            .lock()
+            .unwrap()
+            .get(addr)
+            .is_some_and(|route| !route.stop.is_cancelled())
     }
 
     fn poll_send(
@@ -452,13 +545,6 @@ impl CustomSender for CarrierState {
             .segment_size
             .unwrap_or(transmit.contents.len())
             .max(1);
-        for packet in transmit.contents.chunks(segment_size) {
-            // A full queue is datagram loss. Waiting here would stall unrelated QUIC paths.
-            let Ok(slot) = route.outgoing.try_reserve() else {
-                break;
-            };
-            slot.send(Bytes::copy_from_slice(packet));
-        }
-        Poll::Ready(Ok(()))
+        Poll::Ready(route.outgoing.send(transmit.contents, segment_size))
     }
 }

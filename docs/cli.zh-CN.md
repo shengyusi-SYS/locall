@@ -28,7 +28,7 @@ locall service share Docs --link --qr
 locall share accept LINK
 ```
 
-打开终端显示的本机网址。端口冲突时可接受建议端口，或用 `--port ENDPOINT=PORT` 调整本机端口。Workstation 仍使用 8080。
+打开终端显示的本机网址。端口冲突时，接受建议或运行提示中的 `locall entry use` 命令。也可以修改其中的 `--port ENDPOINT=PORT` 自选本机端口。Workstation 仍使用 8080。再次打开链接会沿用本机地址。
 
 - 群分享可用 `locall service share Docs --link --limit 5`，最多五台设备。默认限一台，每台设备只计一次。
 - `--duration` 可选 `1h`、`1d`（默认）、`7d`、`permanent`。临时访问从生成时起算，长期访问需在一天内领取。
@@ -68,6 +68,7 @@ locall pair open
 | 结束一次分享并收回该链接授予的全部访问权 | `locall share revoke ID` |
 | 区分已授权、已连接和使用中的设备 | `locall service grants Docs` |
 | 查看设备 ID、流量和最近接入情况 | `locall service grants Docs --details` |
+| 对所有使用方停用或启用服务，保留授权 | `locall service update Docs --enabled false` 或 `--enabled true` |
 | 更换常规服务端口并保留共享 | `locall service update Docs --target http://localhost:8081` |
 | 共享固定 SSH 端口 | `locall service add 22 --fixed --name SSH`，再执行 `locall service share SSH` |
 | 预览更换固定端口会影响哪些设备 | `locall service update SSH --target 2222 --preview` |
@@ -85,7 +86,8 @@ locall pair open
 | 刷新对方的共享目录 | `locall service remote Workstation --refresh` |
 | 查看入口 ID、各通道地址和连接详情 | `locall entry list --details` |
 | 只看 Docs 的实际链路和实时流量 | `locall entry list --service Docs --watch` |
-| 暂停或恢复入口 | `locall entry update ID --enabled false` 或 `--enabled true` |
+| 释放或恢复整项服务的本机端口，任选一个入口 ID | `locall entry update ID --service-enabled false` 或 `--service-enabled true` |
+| 单独暂停或恢复一个入口 | `locall entry update ID --enabled false` 或 `--enabled true` |
 | 修改独立入口的本地端口 | `locall entry update ID --port 18080` |
 | 移除本机入口，保留对方授权 | `locall entry remove ID` |
 
@@ -100,8 +102,8 @@ locall pair open
 | 想了解什么 | 命令 |
 | --- | --- |
 | 谁正在使用 Docs，流量有多大 | `locall service grants Docs --watch` |
-| 当前服务路径、选路原因、延迟和实际路数 | `locall links --paths` |
-| 设备控制请求、路径变化和闲置释放 | `locall links --history Laptop` |
+| 当前路径、选路原因、各端口延迟、TCP 重传与写入等待 | `locall links --paths` |
+| 设备控制请求、当前 IPv6 路由和路径变化 | `locall links --history Laptop` |
 | 最近一次 TCP 尝试和近 15 分钟的路径变化及原因 | `locall links --history Laptop --service-id ID --direction incoming` |
 | 能否找到对端并读取服务目录 | `locall links --check Laptop` |
 | 本机监听、地址映射和中继状态 | `locall links` |
@@ -110,7 +112,11 @@ locall pair open
 
 历史查询使用**完整服务 ID**，提供方从 `locall service list --json` 取 `id` 并用 `incoming`，使用方从 `locall entry list --details` 取服务 ID 并用 `outgoing`。省略服务 ID 和方向则查看设备控制连接。
 
-`--history` 显示最近一次 TCP 尝试的各阶段耗时、IPv4 和 IPv6 结果，以及最近六次路径变化。加 `--json` 可读完整采样。设备 TCP 通道就绪后，服务仍可能走中继。用 `--paths` 查看当前路径、端口对和发起端的补路重试时间。
+`--history` 显示最近一次 TCP 尝试和最近六次路径变化。加上 `--service-id` 和 `--direction` 查看指定服务的结果。通过固定监听接通时可看到接收连接的一端及端口。**接收间隔**是路径退出前后两次收到业务数据的时间差，可能包含应用空闲时间。**中继时长**是连接连续使用中继的时间。加 `--json` 可读完整采样。
+
+**当前 IPv6 路由**列出下一跳和公网前缀的通告者。`--json` 中的 `ipv6_route.prefix.next_hop_advertises` 为 `false` 时，仅观察到其他路由器通告此前缀。缺少记录时该值为空。
+
+用 `--paths` 查看当前路径、端口对和发起端的补路重试时间。设备 TCP 通道就绪后，服务仍可能走中继。
 
 ### 选择服务路径
 
@@ -125,50 +131,58 @@ locall pair open
 | `locall links --try relay SESSION` | 检查这项服务经中继到对端的完整路径 |
 | `locall links --try udp-new SESSION` | 正在使用 UDP 直连时，检查新的客户端源端口 |
 | `locall links --select SESSION.PATH` | 临时切换，路径关闭或连接结束后失效 |
-| `locall links --pin SESSION.PATH` | 固定路径。不可用时暂用其他允许的路径，恢复后切回 |
+| `locall links --pin SESSION.PATH` | 固定直连协议和 IP 版本，或指定中继。不可用时暂用其他允许的路径，恢复后切回 |
 | `locall links --prefer SESSION tcp` | 保存 TCP 优先，依次考虑 TCP 直连、中继和 UDP 直连 |
 | `locall links --optimize SESSION` | 按偏好重新选优，保留手动选择 |
 | `locall links --auto SESSION` | 清除临时选择和固定路径，保留已保存的偏好和提供方限制 |
 
-`--probe` 和 `--try` 只检查路径。发现可用备选时，复制输出中的 `--select` 命令即可试用。临时选择优先于固定路径，固定路径优先于偏好。
+`--probe` 和 `--try` 保持原路。其他服务正在使用 TCP IPv4 时，可以对这项服务试连 `tcp6`，再用返回的路径 ID 执行 `--select`，只切换这项服务。临时选择优先于固定路径，固定路径优先于偏好。
 
 在 `--link auto` 下，新授权和重新授权默认使用 `latency`。已有共享保留原来的[偏好](connectivity.md#服务选路)，包括 `direct`。用 `locall links --prefer SESSION latency` 切换到推荐设置。更改偏好会保留手动选择。
 
-`latency` 仅在传输持续受阻时用实际流量短暂试用其他允许的路径，延迟略高也可尝试，传输明显改善才保留。有实时业务时会跳过这项试用。另可选 `direct`、`tcp`、`relay` 和 `bandwidth`。带宽优先会在持续传输时比较速度。
+`latency` 仅在传输持续受阻时用实际流量比较路径，`bandwidth` 在持续传输时也会比较速度。另可选 `direct`、`tcp` 和 `relay`。交互或媒体通道活跃时跳过提速试用。
+
+试用期间，在 `locall links --choose` 里选「本次保留」，或执行 `locall links --paths` 给出的 `--select` 命令，也可以改选其他路径。手动选择后，这项服务结束比较。
+
+`--paths` 和 `--history` 显示试用结果。实时通道接入时停止比较，沿用当前路径。提速不明显或采样未完成时回到原路。没有可比结果时，传输持续受阻可再试。
 
 ### 测量吞吐
 
 任选一端发起。提供方运行 `locall service measure Docs Laptop`，使用方运行 `locall entry measure` 选择服务。
 
-结果按发起方视角报告延迟、实际路数和双向吞吐。加 `--sustained` 时每个方向最多测试 8 秒。每个节点同时只能参与一次测速。测试流量经过服务连接，不调用业务应用。
+结果按发起方视角报告延迟、就绪路数和双向吞吐。加 `--sustained` 时每个方向最多测试 8 秒。每个节点同时只能参与一次测速。测试流量经过服务连接，不调用业务应用。
 
 ### 多端口聚合
 
-提供方运行 `locall service update Docs --parallel 2`，让单次传输尝试两路直连。`4` 最多四路，`1` 恢复默认。修改后仅重连该服务。开启[多端口聚合](connectivity.md#多端口聚合)后，实时数据报仍走主路径，中继保持单路。
+提供方运行 `locall service update Docs --parallel 2`，让单次传输尝试两路直连。`4` 最多四路，`1` 恢复默认。修改后仅重连该服务。Locall 根据交付速度[分配流量](connectivity.md#多端口聚合)，慢路可能暂时空闲。实时数据报仍走主路径，中继保持单路。
 
 ### 按需调优
 
 先保存并查看待应用项。重启转发会应用所有待生效的网络设置，并中断当前传输。转发已停止时，下次开启即生效。
 
 ```sh
-locall settings set --congestion bbr3
+locall settings set --congestion bbr3 --tcp-congestion cubic --relay-congestion auto
 locall settings show
 locall forwarding restart
 ```
 
-单项服务可覆盖本机默认值。例如让 Workstation 到 Laptop 的 UDP 直连以 20 Mbps 为目标，在 Workstation 上运行第一条命令，在 Laptop 上运行第二条。
+`--congestion` 设置本机的默认 QUIC 发送算法。TCP 直连和中继可以分别选择 `auto`、`bbr3`、`cubic`。自动时沿用默认算法，默认是 Brutal 时改用 CUBIC。系统 TCP 的拥塞控制由操作系统管理。
+
+单项服务可覆盖本机默认值。下面让 Workstation 向 Laptop 发送时，UDP 直连以 20 Mbps 为目标，TCP 直连使用 BBR3。在 Workstation 上运行第一条命令，在 Laptop 上运行第二条。
 
 ```sh
-locall service tune Docs --congestion brutal --upload 20Mbps
+locall service tune Docs --congestion brutal --upload 20Mbps --tcp-congestion bbr3
 locall service tune Docs --device Workstation --congestion brutal --download 20Mbps
 ```
 
-在 Workstation 上运行 `locall service tune Docs` 查看参数和继承来源。在 Laptop 上用 `locall service tune Docs --device Workstation --reset` 恢复本机默认值，或用 `--inherit download` 只恢复下载目标。[生效配置](connectivity.md#传输调优)变化可能重连该服务。
+在 Workstation 上运行 `locall service tune Docs` 查看参数和继承来源。加 `--inherit tcp-congestion` 只恢复 TCP 继承，加 `--reset` 恢复此服务的全部本机默认值。[生效配置](connectivity.md#传输调优)变化可能重连该服务。
 
 ## 运行和管理节点
 
-- `locall open` 启动或复用桌面节点并打开管理页。`locall status` 查看状态，`locall run` 在前台运行。
+- `locall open` 启动或复用桌面节点并打开管理页。`locall run` 在前台运行。
+- `locall status` 查看运行中的节点版本和状态，`locall --version` 查看已安装的 CLI 版本。覆盖安装后重启节点。
 - `locall forwarding stop` 暂停转发并保留管理页，`locall forwarding start` 恢复，`locall stop` 退出进程。
+- `locall settings set --start-on-boot true` 开启桌面登录自启。`locall settings show --json` 的 `start_on_boot` 反映系统注册状态，查询失败时为 `null`。
 - `locall settings set --listen 127.0.0.1:14141` 更改管理地址，用 `locall restart` 应用。默认端口为 13131。
 - `locall password` 设置或修改管理密码。忘记密码时先停止节点，再在本机运行 `locall recover-password`。自启与托管见[桌面说明](../packaging/README.txt)。
 - 远程管理需要在被管理设备上用 `run --allow-lan --listen <IP:port> --tls-cert <cert.pem> --tls-key <key.pem>` 配置 HTTPS。另一台设备运行 `locall --url https://host.example.org:13131 device list`，按提示输入管理密码。自有 CA 可用 `--ca-cert` 指定。访问入口建立在被管理设备上。
@@ -183,9 +197,12 @@ locall service tune Docs --device Workstation --congestion brutal --download 20M
 | 操作 | 命令 |
 | --- | --- |
 | 优先物理网络或恢复跟随系统 | `locall settings set --egress prefer-physical` 或 `--egress system` |
+| Android 禁用转发的移动数据 | `locall settings set --egress prefer-physical --cellular never` |
 | 仅使用指定网卡 | `locall settings set --egress-interface ID` |
 | 关闭默认开启的局域网发现 | `locall settings set --lan-discovery false` |
 | 自定义固定直连端口 | `locall settings set --direct-port 4600`，设为 `0` 关闭。 |
+
+Android 选用物理网络时，`--cellular fallback`（默认）仅在 Wi-Fi 和有线网络都断开时使用移动数据，`auto` 按系统推荐，`never` 等待 Wi-Fi 或有线网络恢复。用 `locall status` 查看转发状态和所选网络。
 
 已配对时，用 `locall device addresses Workstation --set nas.example.org --set 192.168.1.20` 替换本机保存的地址。省略选项可查看，用 `--clear` 清空。IPv6 可直接填 `2001:db8::20`，指定端口时写成 `'[2001:db8::20]:4600'`。
 

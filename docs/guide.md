@@ -54,11 +54,19 @@ To add or change an address, open the other device’s details and edit **Fixed 
 
 ## Manage access
 
+### Temporarily disable a service
+
+Open the service on the home screen.
+
+- **Use on this device** · Turn this off to free all local ports for a service shared with you. For a service with multiple ports, you can also pause a single entry from its **…** menu.
+- **Offer this service** · Turn this off to end current sessions and stop new connections. Recipients release their local ports when they sync. The target app keeps running.
+
+Turning the service back on keeps access grants and reuses the saved addresses. Individually paused entries stay paused. Ordinary entries listen even when idle so apps can connect at any time.
+
 ### Pick up where you left off
 
 - **Connection pending** · Reopen the share link. If a port is taken, accept the suggested local port or enter another. Review any pending adapter script. For device pairing, resume verification from the home screen.
 - **Only some devices received access** · Choose **Retry sharing** for the devices that failed. If you closed the dialog, choose **Continue** on the home screen. Review the target and devices again if the target changed.
-- **Taking a break** · Use the **…** menu under **Local entry** to pause or remove an entry. Choose **Resume** after a pause or **Connect** after removal. You can also **Edit port** on individual entries. Template entries are managed as a group.
 
 ### See who is using a service
 
@@ -82,15 +90,21 @@ On the receiving device, find **Service link** in the service details. On the pr
 
 ### Try TCP when UDP downloads are slow
 
-1. While using the service, choose **Check other paths → Try path → TCP · Auto**. You can do this without a fixed listener. The check keeps your current path. For an open alternative, choose **Probe** to measure latency.
-2. Check **Last TCP attempt** for the IP version and any failed step. Even when the device TCP connection is ready, check the path at the top to see what the service is using. If a direct connection fails, choose **Try path → Relay**.
-3. On an available alternative, choose **Switch → Use this session**. Compare speeds in your app. To keep using this path after reconnecting, choose **Pin path**. If it becomes unavailable, Locall uses another allowed path until it recovers.
+1. Open **Check other paths → Try path → TCP · Auto**. To check a particular network, pick **IPv4** or **IPv6**. The service stays on its current path during the check.
+2. Check **Last TCP attempt** for the IP version, listener port or failed step. If one device can accept inbound TCP, enable **Settings → Network → Fixed direct port** there and allow that port through its firewall. Connected devices try it automatically.
+3. Choose **Switch → Use this session** and compare speeds in your app. **Pin path** keeps the choice for this service. If the pinned path fails, Locall uses another allowed path until it recovers.
+
+If TCP over IPv6 works intermittently, compare the next hop under **Check other paths → Current IPv6 route** after a successful and a failed attempt. When your system reports router advertisements, expand **Discovered routers** to see which router advertised your public prefix.
 
 ### Let Locall choose
 
 New shares use **Latency first** (recommended), as do shares you revoke and later restore. Existing shares keep their preference, including **Direct first**.
 
-With **Latency first**, Locall briefly tries another allowed path with your app’s traffic only if data keeps backing up. It may try a path with slightly higher latency and keeps it only if transfers improve noticeably. Locall skips these trials during real-time use. The current path and **Link history** show why Locall switched.
+With **Latency first**, Locall briefly tries another allowed path with your app’s traffic if data keeps backing up. It keeps a path with slightly higher latency if transfers improve noticeably.
+
+Locall skips speed comparisons while an interactive or media channel is active on the same service. If real-time traffic starts during a trial, both devices stop comparing and stay on the current path. They can still switch if it fails.
+
+During a trial, choose **Keep for this session** to stay on the path being tested without changing your saved preference. Or let Locall choose and check **Link history** to see why.
 
 In the preference menu, choose **TCP first** to try direct TCP, then a relay, then direct UDP. Choose **Relay first** to favor relays or **Bandwidth first** for sustained transfers.
 
@@ -103,9 +117,11 @@ The provider sets **Edit service → Connection limits**. **Auto** lets either s
 | Settings tab | What it controls |
 | --- | --- |
 | **Device & startup** | Device name, ID and startup options. On desktop, Locall keeps running after you close the browser. Android shows a notification while forwarding. iOS may suspend forwarding in the background. |
-| **Network** | Local discovery, fixed direct port, outbound network, discovery and relays, and transport tuning. Local discovery is on by default and exposes the device ID to nearby devices. If a VPN affects routing, choose **Prefer physical networks** where supported. This may use cellular data. |
+| **Network** | Local discovery, fixed direct port, outbound network, discovery and relays, and transport tuning. Local discovery is on by default and exposes the device ID to nearby devices. |
 | **App adapters** | Import and manage adapter packages. |
 | **Dashboard access** | Admin password and desktop dashboard address. Restart Locall to apply an address change. |
+
+Locall follows system routing by default. If a VPN affects connections, try **Prefer physical networks**. On Android, the default for this mode is to use mobile data only when both Wi-Fi and Ethernet are disconnected. To avoid cellular traffic, set **Use mobile data** to **Never**. Forwarding resumes when Wi-Fi or Ethernet reconnects.
 
 Choose **Save network settings**, then **Restart forwarding to apply**. All pending network changes take effect together. This interrupts active connections. If forwarding is off, changes apply at the next start. To tune a single service, open its **Transport tuning** panel. Choose **Use global settings** to return to the device defaults.
 

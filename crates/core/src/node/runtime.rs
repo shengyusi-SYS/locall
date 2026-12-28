@@ -13,7 +13,7 @@ use crate::{CoreError, Result, model::*, transport::TransportRuntime};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use sqlx::SqlitePool;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry::Occupied},
     future::Future,
     net::SocketAddr,
     sync::{Arc, Weak, atomic::Ordering},
@@ -22,7 +22,16 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+const MAX_FLOWS: usize = 256;
+
 pub(super) type StoppingTasks = Vec<AbortOnDropHandle<()>>;
+
+/// Information needed by a host to track forwarding without loading the dashboard.
+pub struct RuntimeStatus {
+    pub runtime: RuntimeState,
+    pub last_error: Option<CoreError>,
+    pub lan_discovery_active: bool,
+}
 
 pub struct OpenPermit {
     pub id: String,
@@ -60,18 +69,52 @@ pub(super) struct State {
     flows: HashMap<String, Flow>,
     pub(super) listeners: HashMap<String, Listener>,
 }
+
+// A provider can be admitting a target or already forwarding it. An outgoing
+// flow belongs to its local entry, even if the remote service has the same ID.
+struct FlowKey {
+    peer: String,
+    owner: FlowOwner,
+}
+
+enum FlowOwner {
+    Provided { service: String, endpoint: String },
+    Entry(String),
+}
+
+pub(super) enum FlowScope<'a> {
+    All,
+    Peer(&'a str),
+    Entry(&'a str),
+    ProvidedService {
+        service: &'a str,
+        peer: Option<&'a str>,
+    },
+    ProvidedEndpoint(&'a str),
+}
+
+impl FlowScope<'_> {
+    fn includes(&self, key: &FlowKey) -> bool {
+        match (self, &key.owner) {
+            (Self::All, _) => true,
+            (Self::Peer(id), _) => *id == key.peer,
+            (Self::Entry(id), FlowOwner::Entry(entry)) => id == entry,
+            (Self::ProvidedService { service, peer }, FlowOwner::Provided { service: id, .. }) => {
+                service == id && peer.is_none_or(|peer| peer == key.peer)
+            }
+            (Self::ProvidedEndpoint(id), FlowOwner::Provided { endpoint, .. }) => id == endpoint,
+            _ => false,
+        }
+    }
+}
+
 struct Pending {
-    peer_id: String,
-    service_id: String,
-    endpoint_id: String,
+    key: FlowKey,
     cancellation: CancellationToken,
     created_at: i64,
 }
 struct Flow {
-    peer_id: String,
-    service_id: String,
-    endpoint_id: String,
-    entry_id: Option<String>,
+    key: FlowKey,
     cancellation: CancellationToken,
     task: AbortOnDropHandle<()>,
 }
@@ -133,47 +176,16 @@ impl State {
         }
     }
 
-    pub(super) fn collect_flows(
-        &mut self,
-        peer: Option<&str>,
-        service: Option<&str>,
-        entry: Option<&str>,
-    ) -> StoppingTasks {
-        self.take_flows(peer, service, entry, None)
-    }
-
-    pub(super) fn collect_endpoint_flows(&mut self, endpoint: &str) -> StoppingTasks {
-        self.take_flows(None, None, None, Some(endpoint))
-    }
-
-    fn take_flows(
-        &mut self,
-        peer: Option<&str>,
-        service: Option<&str>,
-        entry: Option<&str>,
-        endpoint: Option<&str>,
-    ) -> StoppingTasks {
-        if entry.is_none() {
-            self.pending.retain(|_, pending| {
-                let matched = peer.is_none_or(|id| id == pending.peer_id)
-                    && service.is_none_or(|id| id == pending.service_id)
-                    && endpoint.is_none_or(|id| id == pending.endpoint_id);
-                if matched {
-                    pending.cancellation.cancel();
-                }
-                !matched
-            });
-        }
+    pub(super) fn stop_flows(&mut self, scope: FlowScope<'_>) -> StoppingTasks {
+        self.pending.retain(|_, pending| {
+            let stop = scope.includes(&pending.key);
+            if stop {
+                pending.cancellation.cancel();
+            }
+            !stop
+        });
         self.flows
-            .extract_if(|_, flow| {
-                peer.is_none_or(|id| id == flow.peer_id)
-                    && service.is_none_or(|id| id == flow.service_id)
-                    && entry.is_none_or(|id| flow.entry_id.as_deref() == Some(id))
-                    && endpoint.is_none_or(|id| id == flow.endpoint_id)
-                    && ((service.is_none() && endpoint.is_none())
-                        || entry.is_some()
-                        || flow.entry_id.is_none())
-            })
+            .extract_if(|_, flow| scope.includes(&flow.key))
             .map(|(_, flow)| {
                 flow.cancellation.cancel();
                 flow.task
@@ -182,7 +194,7 @@ impl State {
     }
 
     fn stop_all(&mut self) -> StoppingTasks {
-        let mut tasks = self.collect_flows(None, None, None);
+        let mut tasks = self.stop_flows(FlowScope::All);
         for (_, listener) in self.listeners.drain() {
             listener.stop(&mut tasks);
         }
@@ -222,7 +234,7 @@ impl Node {
                 Ok(state
                     .flows
                     .values()
-                    .map(|flow| flow.peer_id.clone())
+                    .map(|flow| flow.key.peer.clone())
                     .collect())
             })
         })
@@ -243,21 +255,52 @@ impl Node {
         error: Option<CoreError>,
         transport: Option<TransportRuntime>,
     ) -> Result<()> {
-        self.execute(move |state| {
+        self.execute_and_drain(move |state| {
             Box::pin(async move {
                 state.transport = transport;
                 state.last_error = error;
+                let tasks = if runtime == RuntimeState::Stopping {
+                    state.stop_all()
+                } else {
+                    vec![]
+                };
                 state.runtime.send_replace(runtime);
-                Ok(())
+                Ok(((), tasks))
             })
         })
         .await
     }
+
+    pub async fn runtime_status(&self) -> Result<RuntimeStatus> {
+        if self.inner.failed.load(Ordering::Acquire) {
+            return Ok(RuntimeStatus {
+                runtime: RuntimeState::Failed,
+                last_error: Some(CoreError::internal()),
+                lan_discovery_active: false,
+            });
+        }
+        self.execute(|state| {
+            Box::pin(async move {
+                state.prune();
+                Ok(RuntimeStatus {
+                    runtime: state.runtime.borrow().clone(),
+                    last_error: state.last_error.clone(),
+                    lan_discovery_active: state
+                        .transport
+                        .as_ref()
+                        .is_some_and(TransportRuntime::lan_discovery_active),
+                })
+            })
+        })
+        .await
+    }
+
     pub async fn snapshot(&self) -> Result<NodeView> {
         if self.inner.failed.load(Ordering::Acquire) {
             return Ok(NodeView {
                 device_id: self.device_id(),
                 name: "Locall".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 runtime: RuntimeState::Failed,
                 active_flows: 0,
                 network: NetworkStatus::default(),
@@ -285,7 +328,7 @@ impl Node {
         let wanted = all_entries.map(|entries| {
             entries
                 .iter()
-                .filter(|entry| entry.enabled)
+                .filter(|entry| entry.requested())
                 .map(|entry| entry.peer_id.clone())
                 .collect::<HashSet<_>>()
         });
@@ -298,7 +341,7 @@ impl Node {
                         Some(peers) => peers,
                         None if *state.runtime.borrow() == RuntimeState::Running => {
                             sqlx::query_scalar::<_, String>(
-                                "SELECT DISTINCT peer_id FROM entries WHERE enabled=1",
+                                "SELECT DISTINCT peer_id FROM entries WHERE enabled AND service_enabled",
                             )
                             .fetch_all(&state.pool)
                             .await?
@@ -311,6 +354,7 @@ impl Node {
                         NodeView {
                             device_id: state.device_id.clone(),
                             name: settings.node_name.clone(),
+                            version: env!("CARGO_PKG_VERSION").into(),
                             network: NetworkStatus::default(),
                             runtime: state.runtime.borrow().clone(),
                             active_flows: state.flows.len(),
@@ -333,13 +377,21 @@ impl Node {
         }
         Ok(view)
     }
-    pub(crate) async fn stop_listeners_and_flows(&self) -> Result<()> {
-        let tasks = self
-            .execute(|state| Box::pin(async move { Ok(state.stop_all()) }))
-            .await?;
+
+    // Cancel under the same queue as admission. Wait outside the queue, before
+    // reporting success, so callers can immediately reuse the released ports.
+    pub(super) async fn execute_and_drain<T, F>(&self, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, Result<(T, StoppingTasks)>>
+            + Send
+            + 'static,
+    {
+        let (value, tasks) = self.execute(operation).await?;
         drain(tasks).await;
-        Ok(())
+        Ok(value)
     }
+
     pub(crate) fn discard_pending(&self, id: &str) {
         let id = id.to_owned();
         let work: Operation = Box::new(move |state| {
@@ -425,7 +477,7 @@ impl Node {
             Box::pin(async move {
                 state.prune();
                 ensure_running(state)?;
-                if state.pending.len() >= 128 || state.flows.len() >= 256 {
+                if state.pending.len() >= 128 || state.flows.len() >= MAX_FLOWS {
                     return Err(CoreError::new(
                         "RESOURCE_LIMIT",
                         "Connection limit reached. Try again shortly",
@@ -437,9 +489,13 @@ impl Node {
                 state.pending.insert(
                     id.clone(),
                     Pending {
-                        peer_id: peer.clone(),
-                        service_id: service.clone(),
-                        endpoint_id: endpoint.clone(),
+                        key: FlowKey {
+                            peer: peer.clone(),
+                            owner: FlowOwner::Provided {
+                                service: service.clone(),
+                                endpoint: endpoint.clone(),
+                            },
+                        },
                         cancellation: cancellation.clone(),
                         created_at: now_ms(),
                     },
@@ -473,12 +529,15 @@ impl Node {
             Box::pin(async move {
                 ensure_running(state)?;
                 state.prune();
-                if permit.cancellation.is_cancelled() || !state.pending.contains_key(&permit.id) {
-                    return Err(CoreError::new(
-                        "GRANT_STALE",
-                        "Access expired. Reconnect to the service",
-                    ));
-                }
+                let pending = match state.pending.entry(permit.id.clone()) {
+                    Occupied(pending) if !permit.cancellation.is_cancelled() => pending,
+                    _ => {
+                        return Err(CoreError::new(
+                            "GRANT_STALE",
+                            "Access expired. Reconnect to the service",
+                        ));
+                    }
+                };
                 let access = check_access(
                     &state.pool,
                     &permit.peer_id,
@@ -496,63 +555,61 @@ impl Node {
                 {
                     return Err(CoreError::new("GRANT_STALE", "Access or target changed"));
                 }
-                if state.flows.len() >= 256 {
+                if state.flows.len() >= MAX_FLOWS {
                     return Err(CoreError::new("RESOURCE_LIMIT", "Connection limit reached"));
                 }
-                state.pending.remove(&permit.id);
-                let id = permit.id.clone();
-                let cancel = permit.cancellation.clone();
-                let handle = supervise_flow(id.clone(), cancel.clone(), task);
-                state.flows.insert(
-                    id.clone(),
-                    Flow {
-                        peer_id: permit.peer_id.clone(),
-                        service_id: permit.service_id.clone(),
-                        endpoint_id: permit.endpoint_id.clone(),
-                        entry_id: None,
-                        cancellation: cancel,
-                        task: handle,
-                    },
-                );
+                let (id, pending) = pending.remove_entry();
+                let flow = supervise_flow(id.clone(), pending.key, pending.cancellation, task);
+                state.flows.insert(id.clone(), flow);
                 Ok(id)
             })
         })
         .await
     }
-    pub(super) async fn spawn_outgoing_flow<F>(&self, entry: Arc<Entry>, task: F) -> Result<()>
+
+    pub(super) async fn spawn_outgoing_flow<F>(&self, entry: &Arc<Entry>, task: F) -> bool
     where
-        F: std::future::Future<Output = Result<()>> + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
     {
-        let task: BoxFuture<'static, Result<()>> = Box::pin(task);
-        self.execute(move |state| {
-            Box::pin(async move {
-                ensure_running(state)?;
-                // The same control queue removes the listener on pause, rebind or unpair.
-                if state.active_listener(&entry).is_none() {
-                    return Ok(());
-                }
-                state.prune();
-                if state.flows.len() >= 256 {
-                    return Err(CoreError::new("RESOURCE_LIMIT", "Connection limit reached"));
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                let cancel = CancellationToken::new();
-                let handle = supervise_flow(id.clone(), cancel.clone(), task);
-                state.flows.insert(
-                    id,
-                    Flow {
-                        peer_id: entry.peer_id.clone(),
-                        service_id: entry.service_id.clone(),
-                        endpoint_id: entry.endpoint_id.clone(),
-                        entry_id: Some(entry.id.clone()),
-                        cancellation: cancel,
-                        task: handle,
-                    },
-                );
-                Ok(())
+        let binding = entry.clone();
+        let node = self.clone();
+        let registered = self
+            .execute(move |state| {
+                Box::pin(async move {
+                    ensure_running(state)?;
+                    // Pause, rebind and unpair remove the listener on this same queue.
+                    if state.active_listener(&binding).is_none() {
+                        return Ok(false);
+                    }
+                    state.prune();
+                    if state.flows.len() >= MAX_FLOWS {
+                        return Err(CoreError::new("RESOURCE_LIMIT", "Connection limit reached"));
+                    }
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let key = FlowKey {
+                        peer: binding.peer_id.clone(),
+                        owner: FlowOwner::Entry(binding.id.clone()),
+                    };
+                    let forward = Box::pin(async move {
+                        let result = task.await;
+                        if let Err(error) = &result {
+                            node.record_entry_error(&binding, Some(error.clone())).await;
+                        }
+                        result
+                    });
+                    let flow = supervise_flow(id.clone(), key, CancellationToken::new(), forward);
+                    state.flows.insert(id, flow);
+                    Ok(true)
+                })
             })
-        })
-        .await
+            .await;
+        match registered {
+            Ok(started) => started,
+            Err(error) => {
+                self.record_entry_error(entry, Some(error)).await;
+                false
+            }
+        }
     }
 }
 
@@ -582,10 +639,12 @@ fn ensure_running(state: &State) -> Result<()> {
 }
 fn supervise_flow(
     id: String,
-    cancel: CancellationToken,
+    key: FlowKey,
+    cancellation: CancellationToken,
     task: BoxFuture<'static, Result<()>>,
-) -> AbortOnDropHandle<()> {
-    AbortOnDropHandle::new(tokio::spawn(async move {
+) -> Flow {
+    let cancel = cancellation.clone();
+    let task = AbortOnDropHandle::new(tokio::spawn(async move {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {}
@@ -593,5 +652,10 @@ fn supervise_flow(
                 tracing::debug!(flow_id = %id, code = %error.code, "forwarding flow ended");
             }
         }
-    }))
+    }));
+    Flow {
+        key,
+        cancellation,
+        task,
+    }
 }

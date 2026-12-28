@@ -49,7 +49,7 @@ pub async fn execute(
             auto_start,
         } => {
             let directory = data_dir.canonicalize().context(tr!("runtime.init"))?;
-            let database = directory.join("locall.sqlite3");
+            let database = locall_core::store::database_path(&directory);
             if !database.is_file()
                 || Backend::new(management_pool(&database).await?)
                     .administrator()

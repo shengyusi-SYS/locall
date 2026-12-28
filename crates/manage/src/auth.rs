@@ -7,6 +7,16 @@ use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 use std::{num::NonZeroU32, sync::Arc};
 
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+
+pub fn validate_new_password(password: &str) -> Result<(), AuthError> {
+    if (12..=MAX_PASSWORD_BYTES).contains(&password.len()) {
+        Ok(())
+    } else {
+        Err(AuthError::InvalidPassword)
+    }
+}
+
 /// The password hash is intentionally never serialized or included in Debug output.
 #[derive(Clone)]
 pub struct Administrator {
@@ -127,7 +137,7 @@ impl AuthnBackend for Backend {
         credentials: Self::Credentials,
     ) -> Result<Option<Self::User>, Self::Error> {
         // Bound work before invoking the password hasher, including unauthenticated input.
-        if credentials.password.len() > 1024 {
+        if credentials.password.len() > MAX_PASSWORD_BYTES {
             return Ok(None);
         }
         let Some(user) = self.administrator().await? else {
@@ -155,9 +165,7 @@ impl AuthnBackend for Backend {
 }
 
 pub async fn hash_password(password: String) -> Result<String, AuthError> {
-    if !(12..=1024).contains(&password.len()) {
-        return Err(AuthError::InvalidPassword);
-    }
+    validate_new_password(&password)?;
     tokio::task::spawn_blocking(move || {
         let salt = SaltString::generate(&mut OsRng);
         Argon2::default()

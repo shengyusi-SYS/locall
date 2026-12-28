@@ -2,11 +2,10 @@
 use super::{
     Node,
     pairing::require_pair,
-    runtime::{State, StoppingTasks, drain},
+    runtime::{FlowScope, State, StoppingTasks},
 };
-use crate::{CoreError, Protocol, Result, model::*};
+use crate::{Protocol, Result, model::*};
 use futures_util::{StreamExt, stream};
-use sqlx::Row;
 use std::collections::HashMap;
 
 impl Node {
@@ -123,16 +122,13 @@ impl Node {
         let mut services: Vec<RemoteService> = self
             .execute(move |state| {
                 Box::pin(async move {
-                    sqlx::query(
+                    Ok(sqlx::query_as::<_, RemoteService>(
                         "SELECT r.* FROM remote_services r JOIN devices d ON r.peer_id=d.peer_id
-                 WHERE d.mutual=1 AND (?1 IS NULL OR r.peer_id=?1) ORDER BY r.peer_id,r.name",
+                        WHERE d.mutual=1 AND (?1 IS NULL OR r.peer_id=?1) ORDER BY r.peer_id,r.name",
                     )
                     .bind(peer)
                     .fetch_all(&state.pool)
-                    .await?
-                    .iter()
-                    .map(remote_row)
-                    .collect()
+                    .await?)
                 })
             })
             .await?;
@@ -149,53 +145,36 @@ impl Node {
     ) -> Result<()> {
         let peer = peer.to_owned();
         let changed = self
-            .execute(move |state| {
+            .execute_and_drain(move |state| {
                 Box::pin(async move { state.replace_directory(&peer, services).await })
             })
             .await?;
-        if let Some(tasks) = changed {
-            drain(tasks).await;
+        if changed {
             self.entries_changed();
         }
         Ok(())
     }
 }
 
-pub(super) fn remote_row(row: &sqlx::sqlite::SqliteRow) -> Result<RemoteService> {
-    Ok(RemoteService {
-        adapter: row
-            .try_get::<Option<sqlx::types::Json<crate::RemoteAdapter>>, _>("adapter")?
-            .map(|v| v.0),
-        link_mode: row.try_get("link_mode")?,
-        parallel: row.try_get("parallel")?,
-        peer_id: row.try_get("peer_id")?,
-        id: row.try_get("id")?,
-        name: row.try_get("name")?,
-        endpoints: row
-            .try_get::<sqlx::types::Json<Vec<RemoteEndpoint>>, _>("endpoints")?
-            .0,
-        target_generation: row.try_get("target_generation")?,
-        available: row.try_get("available")?,
-        expires_at: row.try_get("expires_at")?,
-    })
-}
-
 impl State {
-    pub(super) async fn cached_service(&self, peer: &str, service: &str) -> Result<RemoteService> {
-        let row = sqlx::query("SELECT * FROM remote_services WHERE peer_id=? AND id=?")
+    pub(super) async fn cached_service(
+        &self,
+        peer: &str,
+        service: &str,
+    ) -> Result<Option<RemoteService>> {
+        sqlx::query_as("SELECT * FROM remote_services WHERE peer_id=? AND id=?")
             .bind(peer)
             .bind(service)
             .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(CoreError::not_found)?;
-        remote_row(&row)
+            .await
+            .map_err(Into::into)
     }
 
     async fn replace_directory(
         &mut self,
         peer: &str,
         services: Vec<RemoteService>,
-    ) -> Result<Option<StoppingTasks>> {
+    ) -> Result<(bool, StoppingTasks)> {
         require_pair(&self.pool, peer).await?;
         let mut current = HashMap::new();
         for mut service in services {
@@ -208,18 +187,16 @@ impl State {
             }
             current.insert(service.id.clone(), service);
         }
-        let previous = sqlx::query("SELECT * FROM remote_services WHERE peer_id=?")
-            .bind(peer)
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(|row| {
-                let service = remote_row(row)?;
-                Ok((service.id.clone(), service))
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
+        let previous =
+            sqlx::query_as::<_, RemoteService>("SELECT * FROM remote_services WHERE peer_id=?")
+                .bind(peer)
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .map(|service| (service.id.clone(), service))
+                .collect::<HashMap<_, _>>();
         if previous == current {
-            return Ok(None);
+            return Ok((false, vec![]));
         }
         let mut removed = Vec::new();
         let mut tx = self.pool.begin().await?;
@@ -258,13 +235,21 @@ impl State {
             }
         }
         for service in current.values().filter(|s| previous.get(&s.id) != Some(*s)) {
-            sqlx::query("INSERT OR REPLACE INTO remote_services(peer_id,id,name,endpoints,target_generation,available,link_mode,parallel,adapter,expires_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)")
+            sqlx::query("INSERT OR REPLACE INTO remote_services(peer_id,id,name,endpoints,target_generation,available,link_mode,parallel,adapter,expires_at,enabled)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)")
                 .bind(peer).bind(&service.id).bind(&service.name).bind(sqlx::types::Json(&service.endpoints))
                 .bind(service.target_generation).bind(service.available).bind(service.link_mode).bind(service.parallel)
-                .bind(service.adapter.as_ref().map(sqlx::types::Json)).bind(service.expires_at).execute(&mut *tx).await?;
+                .bind(service.adapter.as_ref().map(sqlx::types::Json)).bind(service.expires_at).bind(service.enabled).execute(&mut *tx).await?;
         }
         self.commit(tx).await?;
+        if let Some(runtime) = &self.transport {
+            for service in current
+                .values()
+                .filter(|s| !s.enabled && previous.get(&s.id).is_some_and(|old| old.enabled))
+            {
+                runtime.disconnect_service(&service.id, Some(peer));
+            }
+        }
         self.note_share_expiry(current.values().filter_map(|s| s.expires_at).min());
         let mut tasks: StoppingTasks = removed.iter().flat_map(|id| self.stop_entry(id)).collect();
         // Retain the saved group until its replacement is ready. Session state, unlike
@@ -273,7 +258,7 @@ impl State {
             .entries()
             .await?
             .into_iter()
-            .filter(|e| e.peer_id == peer && e.enabled)
+            .filter(|e| e.peer_id == peer && e.requested())
         {
             let Some(old) = previous.get(&entry.service_id) else {
                 continue;
@@ -283,7 +268,7 @@ impl State {
             };
             let target = next.endpoints.iter().find(|ep| ep.id == entry.endpoint_id);
             let original = old.endpoints.iter().find(|ep| ep.id == entry.endpoint_id);
-            if target.is_none() {
+            if !next.enabled || target.is_none() {
                 tasks.extend(self.stop_entry(&entry.id));
                 continue;
             }
@@ -291,7 +276,7 @@ impl State {
                 && (old.adapter != next.adapter
                     || original.map(|e| e.port) != target.map(|e| e.port))
             {
-                tasks.extend(self.collect_flows(None, None, Some(&entry.id)));
+                tasks.extend(self.stop_flows(FlowScope::Entry(&entry.id)));
             }
             if next.adapter.is_some()
                 && (old.adapter != next.adapter || old.name != next.name)
@@ -300,6 +285,6 @@ impl State {
                 listener.withdraw();
             }
         }
-        Ok(Some(tasks))
+        Ok((true, tasks))
     }
 }

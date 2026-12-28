@@ -1,12 +1,10 @@
 //! One adapter binding owns one indivisible group of local sockets.
 use super::{
     Node,
-    directory::remote_row,
-    entries::entry_write_error,
     listeners::{Listener, Socket, bind},
-    runtime::{State, StoppingTasks, drain},
+    runtime::{State, StoppingTasks},
 };
-use crate::{CoreError, Entry, EntryStatus, RemoteService, Result, UsedService};
+use crate::{CoreError, Entry, EntryStatus, RemoteService, Result};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
@@ -29,21 +27,18 @@ fn reserve(
             // Offline groups release their sockets but keep their saved addresses.
             if others
                 .iter()
-                .any(|e| e.enabled && e.protocol == endpoint.protocol && e.listen_addr == addr)
+                .any(|e| e.can_listen() && e.protocol == endpoint.protocol && e.listen_addr == addr)
             {
                 return Err(CoreError::port_in_use());
             }
-            let mut entry = old.cloned().unwrap_or_else(|| Entry {
-                id: uuid::Uuid::new_v4().to_string(),
-                peer_id: service.peer_id.clone(),
-                service_id: service.id.clone(),
-                endpoint_id: endpoint.id.clone(),
-                protocol: endpoint.protocol,
-                listen_addr: addr.clone(),
-                enabled: true,
-                status: EntryStatus::Stopped,
-                last_error: None,
-                discovered: false,
+            let mut entry = old.cloned().unwrap_or_else(|| {
+                Entry::new(
+                    service.peer_id.clone(),
+                    service.id.clone(),
+                    endpoint.id.clone(),
+                    endpoint.protocol,
+                    addr.clone(),
+                )
             });
             let keep = entry.status == EntryStatus::Listening
                 && entry.listen_addr == addr
@@ -62,6 +57,9 @@ fn reserve(
 }
 
 fn prepare(service: &RemoteService, saved: &[Entry], others: &[Entry]) -> Result<Prepared> {
+    if let Some(entry) = saved.first() {
+        entry.check_service()?;
+    }
     let adapter = service.adapter.as_ref().ok_or_else(CoreError::internal)?;
     if adapter.client_digest.is_some() {
         crate::adapter::ensure_scripts()?;
@@ -132,9 +130,7 @@ impl State {
                 .execute(&mut *tx)
                 .await?;
             for (entry, _) in &group {
-                sqlx::query("INSERT INTO entries(id,peer_id,service_id,endpoint_id,listen_addr,protocol) VALUES(?,?,?,?,?,?)")
-                    .bind(&entry.id).bind(&entry.peer_id).bind(&entry.service_id).bind(&entry.endpoint_id)
-                    .bind(&entry.listen_addr).bind(entry.protocol).execute(&mut *tx).await.map_err(entry_write_error)?;
+                entry.insert(&mut *tx).await?;
             }
             self.commit(tx).await?;
             for old in saved {
@@ -172,11 +168,15 @@ impl State {
         &mut self,
         node: &Node,
         available: &crate::transport::ServiceAvailability,
+        scope: Option<&Entry>,
     ) -> Result<(Vec<Entry>, StoppingTasks)> {
         let mut entries = self.entries().await?;
-        let groups = sqlx::query("SELECT * FROM remote_services WHERE adapter IS NOT NULL AND EXISTS
+        if let Some(scope) = scope {
+            entries.retain(|e| e.peer_id == scope.peer_id && e.service_id == scope.service_id);
+        }
+        let groups = sqlx::query_as::<_, RemoteService>("SELECT * FROM remote_services WHERE adapter IS NOT NULL AND EXISTS
             (SELECT 1 FROM entries e WHERE e.peer_id=remote_services.peer_id AND e.service_id=remote_services.id)")
-            .fetch_all(&self.pool).await?.iter().map(remote_row).collect::<Result<Vec<_>>>()?;
+            .fetch_all(&self.pool).await?;
         let mut by_service = HashMap::<_, Vec<Entry>>::new();
         for entry in entries.drain(..) {
             by_service
@@ -190,7 +190,7 @@ impl State {
             let Some(mut saved) = by_service.remove(&key) else {
                 continue;
             };
-            if !saved.iter().any(|e| e.enabled) {
+            if !saved.iter().any(Entry::can_listen) {
                 entries.extend(saved);
                 continue;
             }
@@ -243,31 +243,30 @@ impl State {
 }
 
 impl Node {
-    pub(super) async fn use_group(&self, service: &RemoteService) -> Result<UsedService> {
-        let service = service.clone();
+    pub(super) async fn use_group(
+        &self,
+        service: RemoteService,
+        resume_id: Option<String>,
+    ) -> Result<Vec<Entry>> {
         let node = self.clone();
-        let (entries, tasks) = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let current = state.cached_service(&service.peer_id, &service.id).await?;
-                    if current != service {
-                        return Err(CoreError::new(
-                            "ENDPOINT_CHANGED",
-                            "The shared target changed. Reconnect to the service",
-                        ));
-                    }
-                    let (saved, others): (Vec<_>, Vec<_>) =
-                        state.entries().await?.into_iter().partition(|e| {
-                            e.peer_id == service.peer_id && e.service_id == service.id
-                        });
-                    state.activate_group(&node, &service, &saved, &others).await
-                })
+        self.execute_and_drain(move |state| {
+            Box::pin(async move {
+                let current = state.cached_service(&service.peer_id, &service.id).await?;
+                if current.as_ref() != Some(&service) || service.adapter.is_none() {
+                    return Err(CoreError::endpoint_changed());
+                }
+                let (saved, others): (Vec<_>, Vec<_>) = state
+                    .entries()
+                    .await?
+                    .into_iter()
+                    .partition(|e| e.peer_id == service.peer_id && e.service_id == service.id);
+                // Directory refresh removes entries when the target generation changes.
+                if resume_id.is_some_and(|id| !saved.iter().any(|entry| entry.id == id)) {
+                    return Err(CoreError::endpoint_changed());
+                }
+                state.activate_group(&node, &service, &saved, &others).await
             })
-            .await?;
-        drain(tasks).await;
-        Ok(UsedService {
-            entries,
-            conflicts: vec![],
         })
+        .await
     }
 }

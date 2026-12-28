@@ -1,15 +1,19 @@
 import { useTranslation } from 'react-i18next';
+import { t } from '../i18n';
 import { Accordion, Button, Group, NumberInput, Select, SegmentedControl, SimpleGrid, Stack, Switch, Text } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api, read } from '../api/client';
-import { nodeQuery } from '../api/queries';
+import { nodeQuery, replaceSnapshot } from '../api/queries';
 import { ErrorNotice } from './shared';
 import type { components } from '../api/schema';
 import { automaticTransport } from '../networkDraft';
 import { congestionLabels } from '../servicePresentation';
 
 type Transport = components['schemas']['TransportSettings'];
+type Overrides = components['schemas']['ServiceTuning'];
+type ReliableKey = 'tcp_congestion' | 'relay_congestion';
+const carriers = [['tcp_congestion', 'link.tcp'], ['relay_congestion', 'link.relay']] as const;
 const windows = [
   ['stream_window_mib', 'tuning.stream'],
   ['receive_window_mib', 'tuning.receive'],
@@ -17,6 +21,27 @@ const windows = [
 ] as const;
 const targets = [['upload_mbps', 'tuning.upload'], ['download_mbps', 'tuning.download']] as const;
 const algorithms = () => (Object.keys(congestionLabels) as Transport['congestion'][]).map((value) => ({ value, label: congestionLabels[value] }));
+
+function summary(value: Transport, detailed = false) {
+  const mode = congestionLabels[value.congestion];
+  if (carriers.every(([key]) => value[key] === 'auto' || value[key] === value.congestion)) return mode;
+  if (!detailed) return t('common.custom');
+  return `UDP ${mode} · TCP ${congestionLabels[value.tcp_congestion]} · ${t('link.relay')} ${congestionLabels[value.relay_congestion]}`;
+}
+
+function CarrierFields({ value, defaults, disabled, onChange }: {
+  value: Overrides; defaults?: Transport; disabled: boolean;
+  onChange: (key: ReliableKey, mode: Transport[ReliableKey] | null) => void;
+}) {
+  const { t } = useTranslation();
+  const modes = (['auto', 'bbr3', 'cubic'] as const).map(value => ({ value, label: congestionLabels[value] }));
+  return <SimpleGrid type="container" cols={{ base: 1, '21em': 2 }} spacing="xs">
+    {carriers.map(([key, label]) => <Select key={key} label={t(label)} allowDeselect={false} disabled={disabled}
+      value={value[key] ?? 'inherit'}
+      data={defaults ? [{ value: 'inherit', label: t('tuning.global', { value: congestionLabels[defaults[key]] }) }, ...modes] : modes}
+      onChange={v => onChange(key, modes.find(m => m.value === v)?.value ?? null)} />)}
+  </SimpleGrid>;
+}
 
 export function TransportTuning({ value, active, disabled, onChange }: {
   value: Transport; active?: Transport | null; disabled: boolean; onChange: (value: Transport) => void;
@@ -28,7 +53,7 @@ export function TransportTuning({ value, active, disabled, onChange }: {
   return <Accordion variant="filled" styles={{ control: { paddingInline: 0 }, content: { paddingInline: 0 } }}>
     <Accordion.Item value="transport">
       <Accordion.Control><Group justify="space-between" gap="xs" pr="xs">
-        {t('tuning.title')}<Text component="span" size="xs" c="dimmed">{congestionLabels[value.congestion]}</Text>
+        {t('tuning.title')}<Text component="span" size="xs" c="dimmed">{summary(value)}</Text>
       </Group></Accordion.Control>
       <Accordion.Panel><Stack gap="md">
         <Stack gap={6}>
@@ -43,12 +68,14 @@ export function TransportTuning({ value, active, disabled, onChange }: {
           <Switch label={t('tuning.loss')} description={t('tuning.compensate')} checked={value.loss_compensation}
             disabled={disabled} onChange={(event) => onChange({ ...value, loss_compensation: event.currentTarget.checked })} />
         </Stack>}
+        <CarrierFields value={value} disabled={disabled}
+          onChange={(key, mode) => onChange({ ...value, [key]: mode ?? 'auto' })} />
         <Stack gap={6}>
           <Text size="sm" fw={500}>{t('tuning.windows')}</Text>
           <SimpleGrid cols={3} spacing="xs">{windows.map(input)}</SimpleGrid>
         </Stack>
         <Group justify="space-between" gap="xs">
-          {active && <Text size="xs" c="dimmed">{t('tuning.active', { algorithm: congestionLabels[active.congestion], windows: windows.map(([key]) => active[key]).join('/') })}</Text>}
+          {active && <Text size="xs" c="dimmed">{t('tuning.active', { algorithm: summary(active, true), windows: windows.map(([key]) => active[key]).join('/') })}</Text>}
           <Button size="compact-xs" variant="subtle" disabled={disabled} onClick={() => onChange(automaticTransport)}>{t('common.reset')}</Button>
         </Group>
       </Stack></Accordion.Panel>
@@ -56,8 +83,10 @@ export function TransportTuning({ value, active, disabled, onChange }: {
   </Accordion>;
 }
 
-type Overrides = components['schemas']['ServiceTuning'];
-const inheritAll = { congestion: null, upload_mbps: null, download_mbps: null, loss_compensation: null };
+const inheritAll = {
+  congestion: null, tcp_congestion: null, relay_congestion: null,
+  upload_mbps: null, download_mbps: null, loss_compensation: null,
+} satisfies Required<Overrides>;
 
 export function ServiceTransportTuning({ serviceId, peerId, active }: {
   serviceId: string; peerId?: string; active: boolean;
@@ -75,8 +104,7 @@ export function ServiceTransportTuning({ serviceId, peerId, active }: {
   const save = useMutation({
     mutationFn: (body: Overrides) => read(api.PATCH('/api/v1/services/{service_id}/transport', { params, body })),
     onSuccess: async (value) => {
-      await client.cancelQueries({ queryKey });
-      client.setQueryData(queryKey, value);
+      await replaceSnapshot(client, queryKey, value);
       setPatch({});
       setOpen(false);
       void client.invalidateQueries({ queryKey: nodeQuery.queryKey });
@@ -88,13 +116,12 @@ export function ServiceTransportTuning({ serviceId, peerId, active }: {
   const algorithm = draft.congestion ?? defaults.congestion;
   const dirty = (Object.keys(patch) as (keyof Overrides)[]).some((key) => patch[key] !== (overrides[key] ?? null));
   const custom = Object.values(draft).some((v) => v != null);
-  const current = congestionLabels[effective.congestion];
-  const summary = Object.keys(overrides).length ? current : t('tuning.global', { value: current });
+  const status = Object.keys(overrides).length ? summary(effective) : t('tuning.global', { value: summary(defaults) });
   return <Accordion variant="filled" value={open ? 'transport' : null} onChange={(v) => setOpen(!!v)}>
     <Accordion.Item value="transport">
       <Accordion.Control><Group justify="space-between" gap="xs" pr="xs">
         <Text component="span" fw={600} size="sm">{t('tuning.title')}</Text>
-        <Text component="span" size="xs" c="dimmed">{dirty ? t('tuning.unsaved') : summary}</Text>
+        <Text component="span" size="xs" c="dimmed">{dirty ? t('tuning.unsaved') : status}</Text>
       </Group></Accordion.Control>
       <Accordion.Panel><Stack gap="md">
         <Select label={t('tuning.congestion')} allowDeselect={false} disabled={save.isPending}
@@ -118,6 +145,8 @@ export function ServiceTransportTuning({ serviceId, peerId, active }: {
           </Stack>
           <Text size="xs" c="dimmed">{t('tuning.hint')}</Text>
         </>}
+        <CarrierFields value={draft} defaults={defaults} disabled={save.isPending}
+          onChange={(key, mode) => setPatch({ ...patch, [key]: mode })} />
         {dirty && active && <Text size="xs" c="orange">{t('tuning.warning')}</Text>}
         <ErrorNotice error={error ?? save.error} />
         <Group justify="space-between" gap="xs">

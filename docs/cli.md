@@ -28,7 +28,7 @@ On **Laptop**, replace `LINK` with the link you received. Add `--preview` to see
 locall share accept LINK
 ```
 
-Open the local URL shown in the terminal. If the port is busy, accept the suggested port or specify `--port ENDPOINT=PORT`. Workstation keeps using 8080.
+Open the local URL shown in the terminal. If the port is busy, accept the suggestion or run the printed `locall entry use` command. Change `--port ENDPOINT=PORT` to choose another local port. Workstation keeps using 8080. Opening the link again reuses your local address.
 
 - For a group, use `locall service share Docs --link --limit 5`. The default limit is one device. Each device counts once.
 - Set `--duration` to `1h`, `1d` (default), `7d` or `permanent`. Temporary access starts when you create the link. Claim permanent access within one day.
@@ -68,6 +68,7 @@ Substitute your names and IDs in the examples. Most service and device selectors
 | End a share and revoke all access granted through it | `locall share revoke ID` |
 | See who has access, who is connected and who is using the service | `locall service grants Docs` |
 | Inspect device IDs, traffic and recent access | `locall service grants Docs --details` |
+| Disable or enable a service for all recipients, keeping grants | `locall service update Docs --enabled false` or `--enabled true` |
 | Change a regular service’s port and keep sharing | `locall service update Docs --target http://localhost:8081` |
 | Share a fixed SSH port | `locall service add 22 --fixed --name SSH`, then `locall service share SSH` |
 | Preview who would lose access after a fixed port change | `locall service update SSH --target 2222 --preview` |
@@ -85,7 +86,8 @@ Changing a fixed port requires sharing again. Review the preview and repeat with
 | Refresh shares from one device | `locall service remote Workstation --refresh` |
 | Inspect entry IDs, channel addresses and connection details | `locall entry list --details` |
 | Watch the current path and live traffic for Docs | `locall entry list --service Docs --watch` |
-| Pause or resume an entry | `locall entry update ID --enabled false` or `--enabled true` |
+| Free or restore all local ports for a service using any of its entry IDs | `locall entry update ID --service-enabled false` or `--service-enabled true` |
+| Pause or resume just one entry | `locall entry update ID --enabled false` or `--enabled true` |
 | Change an independent entry’s local port | `locall entry update ID --port 18080` |
 | Remove a local entry and keep the provider’s grant | `locall entry remove ID` |
 
@@ -100,8 +102,8 @@ Use the service once, then run `locall links --choose`. Choose the service and p
 | What to check | Command |
 | --- | --- |
 | Who is using Docs and how much traffic is flowing | `locall service grants Docs --watch` |
-| Current paths, selection reasons, latency and active port counts | `locall links --paths` |
-| Control requests, path changes and idle releases on a device | `locall links --history Laptop` |
+| Current paths, selection reasons, per-port latency, TCP retransmissions and write delays | `locall links --paths` |
+| Device control requests, current IPv6 route and path changes | `locall links --history Laptop` |
 | Latest TCP attempt and reasons for path changes in the last 15 minutes | `locall links --history Laptop --service-id ID --direction incoming` |
 | Peer reachability and access to its service directory | `locall links --check Laptop` |
 | Listeners, address mappings and relay status | `locall links` |
@@ -110,7 +112,11 @@ Use the service once, then run `locall links --choose`. Choose the service and p
 
 For history, use the **full service ID**. On the provider, get `id` from `locall service list --json` and use `incoming`. On the receiver, get the service ID from `locall entry list --details` and use `outgoing`. Omit both service options to inspect the device control connection.
 
-`--history` shows the last TCP attempt, measured setup times, IPv4 and IPv6 outcomes, and the latest six path changes. Add `--json` for all samples. A service may still use a relay when the device’s TCP connection is ready. Use `--paths` to see the active path, port pairs and any pending retry on the initiating device.
+`--history` shows the last TCP attempt and the latest six path changes. Include `--service-id` and `--direction` for that service’s result. A successful connection to a fixed listener shows which device accepted it and on which port. The **receive gap** spans the last service data received before a path loss and the first data received afterwards. It can include app idle time. **Time on relay** measures how long the connection used a relay. Add `--json` for all samples.
+
+**Current IPv6 route** shows the next hop and the routers advertising your public prefix. In `--json`, `ipv6_route.prefix.next_hop_advertises` is `false` when only other routers advertised the prefix. A missing value means there is too little information to tell.
+
+Use `--paths` to see the active path, port pairs and any pending retry on the initiating device. A service may still use a relay when the device’s TCP connection is ready.
 
 ### Choose a service path
 
@@ -125,50 +131,58 @@ For history, use the **full service ID**. On the provider, get `id` from `locall
 | `locall links --try relay SESSION` | Check the full service path to the peer through a relay |
 | `locall links --try udp-new SESSION` | Check a new client source port while using direct UDP |
 | `locall links --select SESSION.PATH` | Switch until the path closes or the connection ends |
-| `locall links --pin SESSION.PATH` | Keep a path across reconnects. Fall back to an allowed path during an outage and switch back on recovery |
+| `locall links --pin SESSION.PATH` | Pin the transport and IP version, or the relay. Use an allowed fallback until the pinned path recovers |
 | `locall links --prefer SESSION tcp` | Save TCP first. Try direct TCP, then a relay, then direct UDP |
 | `locall links --optimize SESSION` | Reevaluate paths using the saved preference while keeping manual choices |
 | `locall links --auto SESSION` | Clear temporary choices and pins. Keep the saved preference and provider limits |
 
-`--probe` and `--try` check paths without switching. When an alternative is available, copy the suggested `--select` command to try it. A temporary choice takes priority over a pin, and a pin takes priority over a preference.
+`--probe` and `--try` leave traffic on its current path. For example, try `tcp6` on one service while another uses TCP over IPv4. Use the returned path ID with `--select` to switch just that service. A temporary choice takes priority over a pin, and a pin takes priority over a preference.
 
 With `--link auto`, new shares default to `latency`, including after you revoke and restore access. Existing shares keep their preference, including `direct`. Run `locall links --prefer SESSION latency` to use the recommended setting. Changing the preference preserves manual choices.
 
-With `latency`, Locall briefly tries another allowed path with live traffic only if data keeps backing up. It accepts slightly higher latency only if transfer speed improves noticeably. It skips these trials during real-time use. You can also prefer `direct`, `tcp` or `relay`, or choose `bandwidth` to compare speeds during sustained transfers.
+With `latency`, Locall compares paths with live traffic only if data keeps backing up. With `bandwidth`, it also compares speeds during sustained transfers. You can also choose `direct`, `tcp` or `relay`. Locall skips speed comparisons while interactive or media channels are active.
+
+During a trial, choose **Keep for this session** in `locall links --choose` or run the `--select` command shown by `locall links --paths`. You can also select a different path. Either choice ends the comparison for this service.
+
+`--paths` and `--history` show the outcome. If real-time traffic starts, Locall stops comparing and stays on the current path. It returns to the previous path if the speed gain is unclear or sampling failed. Without a comparable result, it can try again if data keeps backing up.
 
 ### Measure throughput
 
 Start a test on either device. Run `locall service measure Docs Laptop` on the provider or `locall entry measure` on the receiver to choose a service.
 
-The result reports latency, active port count and throughput in both directions from the initiator’s perspective. Use `--sustained` for up to eight seconds per direction. Each node can participate in one test at a time. Test traffic uses the service connection without calling the app.
+The result reports latency, available port count and throughput in both directions from the initiator’s perspective. Use `--sustained` for up to eight seconds per direction. Each node can participate in one test at a time. Test traffic uses the service connection without calling the app.
 
 ### Combine direct ports
 
-On the provider, run `locall service update Docs --parallel 2` to try two direct port pairs for one transfer. Use `4` for up to four or `1` to return to the default. This reconnects only this service. Real-time datagrams stay on the primary path. A relay uses one path.
+On the provider, run `locall service update Docs --parallel 2` to try two direct port pairs for one transfer. Use `4` for up to four or `1` to return to the default. This reconnects only this service. Locall favors faster delivery and can leave a slow port idle. Real-time datagrams stay on the primary path. A relay uses one path.
 
 ### Optional tuning
 
 Save and review changes first. Restarting forwarding applies all pending network settings and interrupts active transfers. If forwarding is stopped, the next start applies them.
 
 ```sh
-locall settings set --congestion bbr3
+locall settings set --congestion bbr3 --tcp-congestion cubic --relay-congestion auto
 locall settings show
 locall forwarding restart
 ```
 
-Each service can override local defaults. For a direct UDP target of 20 Mbps from Workstation to Laptop, run the first command on Workstation and the second on Laptop.
+`--congestion` sets the local QUIC sender default. Direct TCP and relay paths each accept `auto`, `bbr3` or `cubic`. Auto follows the default, using CUBIC when the default is Brutal. The OS manages the underlying TCP congestion control.
+
+Each service can override local defaults. To target 20 Mbps over direct UDP and use BBR3 over direct TCP from Workstation to Laptop, run the first command on Workstation and the second on Laptop.
 
 ```sh
-locall service tune Docs --congestion brutal --upload 20Mbps
+locall service tune Docs --congestion brutal --upload 20Mbps --tcp-congestion bbr3
 locall service tune Docs --device Workstation --congestion brutal --download 20Mbps
 ```
 
-On Workstation, use `locall service tune Docs` to see settings and which values are inherited. On Laptop, run `locall service tune Docs --device Workstation --reset` to restore local defaults or use `--inherit download` for just the download target. Changing the effective settings can reconnect this service.
+On Workstation, use `locall service tune Docs` to see settings and which values are inherited. Add `--inherit tcp-congestion` to restore only the TCP setting or `--reset` to restore all local defaults for this service. Changing the effective settings can reconnect this service.
 
 ## Run and administer a node
 
-- `locall open` starts or reuses the desktop node and opens its dashboard. `locall status` shows its state. `locall run` runs in the foreground.
+- `locall open` starts or reuses the desktop node and opens its dashboard. `locall run` runs in the foreground.
+- `locall status` shows the running node’s version and state. `locall --version` shows the installed CLI version. Restart the node after an upgrade.
 - `locall forwarding stop` keeps management available. `locall forwarding start` resumes. `locall stop` exits the process.
+- `locall settings set --start-on-boot true` starts Locall at login. `locall settings show --json` reports the system registration in `start_on_boot`, or `null` if the check fails.
 - `locall settings set --listen 127.0.0.1:14141` changes the dashboard address. Apply it with `locall restart`. The default port is 13131.
 - `locall password` sets or changes the admin password. Use `locall recover-password` locally with the node stopped for recovery. [Desktop hosting](../packaging/README.txt) covers startup and services.
 - To manage another node, configure HTTPS on it with `run --allow-lan --listen <IP:port> --tls-cert <cert.pem> --tls-key <key.pem>`. Run `locall --url https://host.example.org:13131 device list` and enter the admin password. Use `--ca-cert` for your own CA. Entries belong to the managed node.
@@ -183,9 +197,12 @@ Run `locall settings interfaces --json` to see which outbound networks this node
 | Task | Command |
 | --- | --- |
 | Prefer a physical network or follow system routing | `locall settings set --egress prefer-physical` or `--egress system` |
+| Keep Android forwarding off mobile data | `locall settings set --egress prefer-physical --cellular never` |
 | Use one interface | `locall settings set --egress-interface ID` |
 | Stop LAN discovery, enabled by default | `locall settings set --lan-discovery false` |
 | Set a custom direct port | `locall settings set --direct-port 4600`. Use `0` to turn it off. |
+
+With `--egress prefer-physical` on Android, `--cellular fallback` (the default) uses mobile data only when both Wi-Fi and Ethernet are disconnected. Choose `auto` to follow Android’s recommendation or `never` to wait for Wi-Fi or Ethernet. Run `locall status` to see the forwarding state and selected network.
 
 For a paired device, run `locall device addresses Workstation --set nas.example.org --set 192.168.1.20` to replace the addresses saved here. Omit the options to view the list or use `--clear` to clear it. For IPv6, use `2001:db8::20` or `'[2001:db8::20]:4600'` with a custom port.
 

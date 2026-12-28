@@ -2,7 +2,7 @@
 set -euo pipefail
 mode=${1:-install}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-binary=${2:-$script_dir/../locall}
+version=${2:-}
 destination=${3:-$HOME/Applications/Locall.app}
 data_dir=${4:-}
 config=${5:-}
@@ -23,13 +23,16 @@ trap 'rm -f -- "$source_file"' EXIT
   elif [[ "$mode" == package ]]; then
     printf '  set executablePath to (POSIX path of (path to me)) & "/Contents/MacOS/locall"\n'
   elif [[ "$mode" == install ]]; then
+    binary=${2:-$script_dir/../locall}
     [[ -x "$binary" ]] || { printf 'Missing executable: %s\n' "$binary" >&2; exit 1; }
     binary="$(cd -- "$(dirname -- "$binary")" && pwd)/$(basename -- "$binary")"
+    version=$("$binary" --version)
+    version=${version##* }
     printf '  set executablePath to '
     apple_string "$binary"
     printf '\n'
   else
-    printf 'Usage: %s install [binary] [application.app] [data-directory] [config.json] | bundle|package [binary] [application.app]\n' "$0" >&2
+    printf 'Usage: %s install [binary] [application.app] [data-directory] [config.json] | bundle|package version [application.app]\n' "$0" >&2
     exit 2
   fi
   printf '  set launchCommand to quoted form of executablePath\n'
@@ -50,6 +53,8 @@ mkdir -p -- "$(dirname -- "$destination")"
 osacompile -o "$destination" "$source_file"
 plist="$destination/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string fun.eztools.locall "$plist"
+plutil -replace CFBundleShortVersionString -string "${version%%[-+]*}" "$plist"
+plutil -replace CFBundleVersion -string "${version%%[-+]*}" "$plist"
 # Newer osacompile versions name an asset catalog icon that overrides CFBundleIconFile.
 if plutil -extract CFBundleIconName raw -o - "$plist" >/dev/null 2>&1; then
   plutil -remove CFBundleIconName "$plist"

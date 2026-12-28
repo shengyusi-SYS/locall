@@ -23,7 +23,7 @@ beforeEach(() => {
   failed = '';
   generation = 1;
   pairingB = b.device.pairing_id;
-  access = { entries: [], conflicts: [] };
+  access = { peer_id: a.value, service_id: saved.id, entries: [], conflicts: [] };
   requests.length = 0;
   bodies.length = 0;
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
@@ -44,10 +44,10 @@ beforeEach(() => {
       }
       if (path === '/api/v1/services') return Response.json(saved);
       if (path === '/api/v1/share-links') return Response.json({ text: 'link' });
-      if (path === '/api/v1/entries' || path === '/api/v1/share-links/claim') {
+      if (path === '/api/v1/entries' || path === '/api/v1/share-links/claim' || path === '/api/v1/entries/paused') {
         return access === 'approval'
           ? Response.json({ code: 'ADAPTER_APPROVAL_REQUIRED', message: 'approve' }, { status: 409 })
-          : Response.json(access);
+          : Response.json(request.method === 'PATCH' ? { id: 'paused', adapter_id: 'app' } : access);
       }
       return Response.json({ runtime: 'running' });
     },
@@ -62,7 +62,11 @@ afterEach(() => {
 
 test('creating without recipients needs neither runtime nor grants', async () => {
   const { createService } = await import('../src/shareService');
+  const poll = Promise.withResolvers<never[]>();
+  const previous = client.prefetchQuery({ queryKey: ['services'], queryFn: () => poll.promise });
   expect(await createService(client, draft)).toEqual(saved);
+  poll.resolve([]);
+  await previous;
   expect(client.getQueryData(['services'])).toEqual([{ ...saved, shared_with: [] }]);
   expect(requests).toEqual(['POST /api/v1/services']);
 });
@@ -198,7 +202,7 @@ test('link creation sends the reviewed target even when the service cache change
 });
 
 test('claiming or joining a program before it listens completes with no entries', async () => {
-  const { joinService } = await import('../src/shareService');
+  const { joinService } = await import('../src/joinService');
   const service = { peer_id: a.value, service_id: saved.id };
   const joined = { status: 'joined', entries: [] };
   expect(await joinService(client, { ...service, invitation: 'link' })).toEqual(joined);
@@ -207,15 +211,41 @@ test('claiming or joining a program before it listens completes with no entries'
   expect(bodies).toEqual([{ invitation: 'link' }, service]);
 });
 
-test('approval and port conflicts keep a join pending and preserve partial success', async () => {
-  const { joinService } = await import('../src/shareService');
+test('resuming after script approval still targets the saved group', async () => {
+  const { joinService } = await import('../src/joinService');
   const service = { peer_id: a.value, service_id: saved.id };
   access = 'approval';
-  expect(await joinService(client, { ...service, invitation: 'link' })).toEqual({ status: 'approval' });
+  const approval = await joinService(client, { ...service, resumeId: 'paused' });
+  if (approval.status !== 'approval') throw new Error('Expected approval');
+  access = { ...service, entries: [], conflicts: [] };
+  expect((await joinService(client, approval.request)).status).toBe('joined');
+  expect(requests).toEqual(['POST /api/v1/runtime/start', 'PATCH /api/v1/entries/paused', 'PATCH /api/v1/entries/paused']);
+});
+
+test('approval and port conflicts keep a join pending and preserve partial success', async () => {
+  const { joinService } = await import('../src/joinService');
+  const service = { peer_id: a.value, service_id: saved.id };
+  access = 'approval';
+  const approval = await joinService(client, { ...service, invitation: 'link' });
+  if (approval.status !== 'approval') throw new Error('Expected approval');
   const entries = [{ ...service, id: 'one', endpoint_id: 'web', primary: true, protocol: 'tcp' as const,
     listen_addr: '127.0.0.1:8080', enabled: true, status: 'listening' as const, access: 'ready' as const, discovered: false }];
   const conflicts = [{ endpoint_id: 'two', port: 8081, suggested_port: 8082 }];
-  access = { entries, conflicts };
-  expect(await joinService(client, service)).toEqual({ status: 'conflict', conflicts });
+  access = { ...service, entries, conflicts };
+  const next = await joinService(client, approval.request);
+  if (next.status !== 'conflict') throw new Error('Expected port conflict');
+  expect(next.conflicts).toEqual(conflicts);
   expect(client.getQueryData(['entries'])).toEqual(entries);
+
+  const ports = [{ endpoint_id: 'two', port: 8082 }];
+  const other = { ...entries[0], id: 'two', endpoint_id: 'two', listen_addr: '127.0.0.1:8082' };
+  access = { ...service, entries: [other], conflicts: [] };
+  const poll = Promise.withResolvers<typeof entries>();
+  const previous = client.prefetchQuery({ queryKey: ['entries'], queryFn: () => poll.promise });
+  expect(await joinService(client, { ...next.request, ports })).toEqual({ status: 'joined', entries: [other] });
+  poll.resolve(entries);
+  await previous;
+  expect(requests).toEqual(['POST /api/v1/runtime/start', 'POST /api/v1/share-links/claim', 'POST /api/v1/entries', 'POST /api/v1/entries']);
+  expect(bodies).toEqual([{ invitation: 'link' }, service, { ...service, ports }]);
+  expect(client.getQueryData(['entries'])).toEqual([...entries, other]);
 });

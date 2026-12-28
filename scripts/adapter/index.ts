@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import i18next from 'i18next';
 import en from './locales/en.json';
 import zh from './locales/zh-CN.json';
-import { artifacts, root, spawn } from '../run';
+import { artifacts, cargoTargetDir, root, spawn } from '../run';
 
 const { t } = i18next;
 const example = join(root, 'examples/adapters/supercollider');
@@ -47,7 +47,7 @@ type Options = { channel?: string; role?: string; packet?: string };
 async function dev(directory: string, options: Options) {
   const role = options.role ?? 'provider';
   if (role !== 'provider' && role !== 'client') throw new Error(t('role'));
-  const debug = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'locall.exe' : 'locall');
+  const debug = join(cargoTargetDir, 'debug', process.platform === 'win32' ? 'locall.exe' : 'locall');
   const locall = process.env.LOCALL_BIN || (await Bun.file(debug).exists() ? debug : Bun.which('locall'));
   if (!locall) throw new Error(t('binary'));
 

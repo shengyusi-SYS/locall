@@ -22,7 +22,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::{
     AppState, EntryView, EntryViews, adapters,
-    auth::{AuthSession, Credentials},
+    auth::{Administrator, AuthSession, Credentials, validate_new_password},
     diagnostics::Diagnostics,
     hosting::{HostingState, SettingsView},
     http_error::ApiError,
@@ -182,6 +182,44 @@ pub struct SessionStatus {
     pub local: bool,
 }
 
+impl SessionStatus {
+    const LOCAL: &str = "local_management";
+
+    async fn login(
+        mut auth: AuthSession,
+        user: &Administrator,
+        local: bool,
+    ) -> Result<Json<Self>, ApiError> {
+        auth.login(user).await.map_err(|error| {
+            tracing::error!(error = %error, "session login failed");
+            ApiError::internal()
+        })?;
+        auth.session
+            .insert(Self::LOCAL, local)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Ok(Json(Self {
+            authenticated: true,
+            local,
+        }))
+    }
+
+    async fn current(auth: &AuthSession) -> Result<Self, ApiError> {
+        let authenticated = auth.user.is_some();
+        let local = authenticated
+            && auth
+                .session
+                .get::<bool>(Self::LOCAL)
+                .await
+                .map_err(|_| ApiError::internal())?
+                .unwrap_or(false);
+        Ok(Self {
+            authenticated,
+            local,
+        })
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct AvailablePort {
     pub port: u16,
@@ -239,8 +277,10 @@ pub struct MapProgramTargets {
     pub mappings: Vec<ProgramTargetMapping>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct UsedServiceView {
+    pub peer_id: String,
+    pub service_id: String,
     pub entries: Vec<EntryView>,
     pub conflicts: Vec<PortConflict>,
 }
@@ -248,6 +288,8 @@ pub struct UsedServiceView {
 impl UsedServiceView {
     pub(crate) async fn from_used(state: &AppState, used: UsedService) -> Result<Self, ApiError> {
         Ok(Self {
+            peer_id: used.peer_id,
+            service_id: used.service_id,
             entries: EntryViews::changed(&state.node, used.entries).await?,
             conflicts: used.conflicts,
         })
@@ -267,7 +309,7 @@ pub struct HostingRequest {
 #[utoipa::path(post, path = "/api/v1/session/local", request_body = LocalSessionRequest, responses((status = 200, body = SessionStatus), (status = 403, body = CoreError)))]
 async fn local_login(
     State(state): State<AppState>,
-    mut auth: AuthSession,
+    auth: AuthSession,
     connection: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     ApiJson(input): ApiJson<LocalSessionRequest>,
 ) -> Result<Json<SessionStatus>, ApiError> {
@@ -287,17 +329,7 @@ async fn local_login(
         None => state.auth.initialize(crate::random_setup_token()).await?,
     };
     *setup = None;
-    auth.login(&administrator)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    auth.session
-        .insert("local_management", true)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    Ok(Json(SessionStatus {
-        authenticated: true,
-        local: true,
-    }))
+    SessionStatus::login(auth, &administrator, true).await
 }
 
 #[utoipa::path(get, path = "/api/v1/setup", responses((status = 200, body = SetupStatus)))]
@@ -310,7 +342,7 @@ async fn setup_status(State(state): State<AppState>) -> Result<Json<SetupStatus>
 #[utoipa::path(post, path = "/api/v1/setup", request_body = SetupRequest, responses((status = 200, body = SessionStatus), (status = 403, body = CoreError)))]
 async fn setup(
     State(state): State<AppState>,
-    mut auth: AuthSession,
+    auth: AuthSession,
     ApiJson(input): ApiJson<SetupRequest>,
 ) -> Result<Json<SessionStatus>, ApiError> {
     state.auth.check_attempt()?;
@@ -325,9 +357,7 @@ async fn setup(
         ));
     }
     // Validate before the first state change; the core validates the node name itself.
-    if !(12..=1024).contains(&input.password.len()) {
-        return Err(crate::auth::AuthError::InvalidPassword.into());
-    }
+    validate_new_password(&input.password)?;
     state
         .node
         .update_settings(UpdateSettings {
@@ -337,36 +367,18 @@ async fn setup(
         .await?;
     let administrator = state.auth.initialize(input.password).await?;
     *token = None;
-    auth.login(&administrator).await.map_err(|error| {
-        tracing::error!(error = %error, "setup login failed");
-        ApiError::internal()
-    })?;
-    Ok(Json(SessionStatus {
-        authenticated: true,
-        local: false,
-    }))
+    SessionStatus::login(auth, &administrator, false).await
 }
 
 #[utoipa::path(get, path = "/api/v1/session", responses((status = 200, body = SessionStatus)))]
 async fn session_status(auth: AuthSession) -> Result<Json<SessionStatus>, ApiError> {
-    let authenticated = auth.user.is_some();
-    let local = authenticated
-        && auth
-            .session
-            .get::<bool>("local_management")
-            .await
-            .map_err(|_| ApiError::internal())?
-            .unwrap_or(false);
-    Ok(Json(SessionStatus {
-        authenticated,
-        local,
-    }))
+    Ok(Json(SessionStatus::current(&auth).await?))
 }
 
 #[utoipa::path(post, path = "/api/v1/session", request_body = Credentials, responses((status = 200, body = SessionStatus), (status = 401, body = CoreError), (status = 429, body = CoreError)))]
 async fn login(
     State(state): State<AppState>,
-    mut auth: AuthSession,
+    auth: AuthSession,
     ApiJson(input): ApiJson<Credentials>,
 ) -> Result<Json<SessionStatus>, ApiError> {
     state.auth.check_attempt()?;
@@ -383,18 +395,7 @@ async fn login(
                 "Incorrect password or no admin password set on this device",
             )
         })?;
-    auth.login(&user).await.map_err(|error| {
-        tracing::error!(error = %error, "session login failed");
-        ApiError::internal()
-    })?;
-    auth.session
-        .insert("local_management", false)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    Ok(Json(SessionStatus {
-        authenticated: true,
-        local: false,
-    }))
+    SessionStatus::login(auth, &user, false).await
 }
 
 #[utoipa::path(delete, path = "/api/v1/session", responses((status = 204)))]
@@ -418,12 +419,7 @@ async fn change_password(
     ApiJson(input): ApiJson<PasswordRequest>,
 ) -> Result<Json<SessionStatus>, ApiError> {
     state.auth.check_attempt()?;
-    let local = auth
-        .session
-        .get::<bool>("local_management")
-        .await
-        .map_err(|_| ApiError::internal())?
-        .unwrap_or(false);
+    let local = SessionStatus::current(&auth).await?.local;
     if !local
         && auth
             .authenticate(Credentials {
@@ -445,13 +441,7 @@ async fn change_password(
             .administrator()
             .await?
             .ok_or_else(ApiError::internal)?;
-        auth.login(&administrator)
-            .await
-            .map_err(|_| ApiError::internal())?;
-        return Ok(Json(SessionStatus {
-            authenticated: true,
-            local: true,
-        }));
+        return SessionStatus::login(auth, &administrator, true).await;
     }
     auth.logout().await.map_err(|_| ApiError::internal())?;
     Ok(Json(SessionStatus {
@@ -471,8 +461,7 @@ async fn start(State(state): State<AppState>) -> Result<Json<NodeView>, ApiError
 // Rebind the transport without changing the host's persisted startup intent.
 #[utoipa::path(post, path = "/api/v1/runtime/restart", responses((status = 200, body = NodeView)))]
 async fn restart(State(state): State<AppState>) -> Result<Json<NodeView>, ApiError> {
-    state.node.stop_runtime().await?;
-    state.node.reconcile_runtime().await?;
+    state.node.restart_runtime().await?;
     Ok(Json(state.node.snapshot().await?))
 }
 
@@ -496,13 +485,7 @@ async fn stop_host(
     State(state): State<AppState>,
     auth: AuthSession,
 ) -> Result<StatusCode, ApiError> {
-    if auth
-        .session
-        .get::<bool>("local_management")
-        .await
-        .map_err(|_| ApiError::internal())?
-        != Some(true)
-    {
+    if !SessionStatus::current(&auth).await?.local {
         return Err(ApiError::new(
             "MANAGEMENT_FORBIDDEN",
             "Stop Locall on this device",
@@ -911,15 +894,7 @@ async fn update_settings(
 
 #[utoipa::path(get, path = "/api/v1/hosting", responses((status = 200, body = HostingState)))]
 async fn hosting(State(state): State<AppState>) -> Result<Json<HostingState>, ApiError> {
-    if let Some(host) = &state.config.desktop_host {
-        return Ok(Json(host.status().await?));
-    }
-    let supported = state.config.native_host && cfg!(target_os = "android");
-    Ok(Json(HostingState {
-        supported,
-        enabled: state.node.settings().await?.start_on_boot,
-        reason: (!supported).then(|| "This device does not support automatic startup".into()),
-    }))
+    Ok(Json(state.hosting_status().await?))
 }
 
 #[utoipa::path(patch, path = "/api/v1/hosting", request_body = HostingRequest, responses((status = 200, body = HostingState)))]
@@ -927,17 +902,7 @@ async fn update_hosting(
     State(state): State<AppState>,
     ApiJson(input): ApiJson<HostingRequest>,
 ) -> Result<Json<HostingState>, ApiError> {
-    let updated = state
-        .apply_settings(UpdateSettings {
-            start_on_boot: Some(input.enabled),
-            ..Default::default()
-        })
-        .await?;
-    Ok(Json(HostingState {
-        supported: true,
-        enabled: updated.start_on_boot,
-        reason: None,
-    }))
+    Ok(Json(state.set_startup(input.enabled).await?))
 }
 
 #[utoipa::path(get, path = "/api/v1/links", responses((status = 200, body = LinkReport), (status = 503, body = CoreError)))]
@@ -1028,7 +993,6 @@ async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
 #[openapi(
     info(
         title = "locall management API",
-        version = "0.1.0",
         description = "Single-node management. Authenticated routes use a persistent HttpOnly session cookie. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds."
     ),
     paths(

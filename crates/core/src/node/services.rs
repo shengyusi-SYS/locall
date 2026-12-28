@@ -1,11 +1,12 @@
 //! Define local services and publish their targets to authorized devices.
 
 use super::{
-    Node, grants::service_users, pairing::require_pair, rules::ProgramWeb, runtime::drain,
+    Node, grants::service_users, pairing::require_pair, rules::ProgramWeb, runtime::FlowScope,
     valid_name,
 };
 use crate::{AdapterBinding, CoreError, Result, model::*};
-use sqlx::{Row, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool, sqlite::SqliteRow, types::Json};
+use std::collections::HashMap;
 
 struct ServiceChange {
     previous: Option<Service>,
@@ -23,6 +24,7 @@ async fn prepare_change(
     creating: bool,
 ) -> Result<ServiceChange> {
     let UpdateService {
+        enabled,
         name,
         rule,
         expected_rule_revision,
@@ -34,16 +36,12 @@ async fn prepare_change(
     let previous = if creating {
         None
     } else {
-        let row = sqlx::query("SELECT * FROM services WHERE id=?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?
-            .ok_or_else(CoreError::not_found)?;
-        Some(read_service(pool, &row).await?)
+        Some(service_by_id(pool, id).await?)
     };
     let mut service = previous.clone().unwrap_or(Service {
         id: id.to_owned(),
         name: String::new(),
+        enabled: true,
         kind: ServiceKind::Port,
         program: None,
         adapter: None,
@@ -53,6 +51,9 @@ async fn prepare_change(
         link_mode: LinkMode::default(),
         parallel: Parallelism::default(),
     });
+    if let Some(enabled) = enabled {
+        service.enabled = enabled;
+    }
     if let Some(name) = name {
         service.name = valid_name(name)?;
     }
@@ -113,6 +114,12 @@ async fn prepare_change(
 }
 
 impl Node {
+    pub(super) async fn service(&self, id: &str) -> Result<Service> {
+        let id = id.to_owned();
+        self.execute(move |state| Box::pin(async move { service_by_id(&state.pool, &id).await }))
+            .await
+    }
+
     pub async fn services(&self) -> Result<Vec<Service>> {
         self.execute(|state| Box::pin(read_services(&state.pool)))
             .await
@@ -193,18 +200,20 @@ impl Node {
     ) -> Result<Service> {
         let editing_rule = update.rule.is_some();
         let web = ProgramWeb::resolve(update.rule.as_ref()).await?;
-        let (service, tasks) = self.execute(move |state| Box::pin(async move {
+        let (service, refresh_targets) = self.execute_and_drain(move |state| Box::pin(async move {
             let ServiceChange { previous, service, endpoints_changed, replaced, .. } =
                 prepare_change(&state.pool, &id, update, web, creating).await?;
             let mut tx = state.pool.begin().await?;
-            sqlx::query("INSERT INTO services(id,name,kind,program,target_generation,link_mode,parallel,rule_revision,adapter)
-                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,adapter=excluded.adapter,
+            sqlx::query("INSERT INTO services(id,name,kind,program,target_generation,link_mode,parallel,rule_revision,adapter,enabled)
+                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,adapter=excluded.adapter,
+                enabled=excluded.enabled,
                 program=excluded.program,target_generation=excluded.target_generation,
                 link_mode=excluded.link_mode,parallel=excluded.parallel,rule_revision=excluded.rule_revision")
-                .bind(&id).bind(&service.name).bind(kind_value(service.kind))
+                .bind(&id).bind(&service.name).bind(service.kind)
                 .bind(service.program.as_ref().map(sqlx::types::Json))
                 .bind(service.target_generation).bind(service.link_mode).bind(service.parallel).bind(service.rule_revision)
                 .bind(service.adapter.as_ref().map(sqlx::types::Json))
+                .bind(service.enabled)
                 .execute(&mut *tx).await?;
             if endpoints_changed {
                 // Preserve the declared order (the first channel is the primary address)
@@ -227,32 +236,27 @@ impl Node {
             }
             state.commit(tx).await?;
             let parallel_changed = previous.as_ref().is_some_and(|old| old.parallel != service.parallel);
-            let tasks = if replaced || mode_changed || parallel_changed {
-                let tasks = state.collect_flows(None, Some(&id), None);
+            let switched = previous.as_ref().is_some_and(|old| old.enabled != service.enabled);
+            let tasks = if replaced {
+                state.retire_provided_service(&id, None)
+            } else if mode_changed || parallel_changed || (switched && !service.enabled) {
+                let tasks = state.stop_flows(FlowScope::ProvidedService { service: &id, peer: None });
                 if let Some(runtime) = &state.transport {
-                    if replaced {
-                        runtime.close_provided_service(&id, None);
-                    } else {
-                        runtime.disconnect_service(&id,None);
-                    }
+                    runtime.disconnect_service(&id, None);
                 }
                 tasks
             } else {
                 previous.iter().flat_map(|old| service.retired_endpoints(old))
-                    .flat_map(|id| state.collect_endpoint_flows(id)).collect()
+                    .flat_map(|id| state.stop_flows(FlowScope::ProvidedEndpoint(id))).collect()
             };
-            Ok((service, tasks))
+            let refresh_targets = service.enabled && (editing_rule || switched) && service.observes_program();
+            Ok(((service, refresh_targets), tasks))
         })).await?;
-        drain(tasks).await;
-        let service = if editing_rule && service.observes_program() {
+        let service = if refresh_targets {
             if let Err(error) = self.refresh_program_targets().await {
                 tracing::debug!(code = %error.code, "program target refresh failed");
             }
-            self.services()
-                .await?
-                .into_iter()
-                .find(|item| item.id == service.id)
-                .ok_or_else(CoreError::not_found)?
+            self.service(&service.id).await?
         } else {
             service
         };
@@ -264,32 +268,22 @@ impl Node {
 
     pub async fn delete_service(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
-        let tasks = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let mut transaction = state.pool.begin().await?;
-                    sqlx::query("DELETE FROM service_endpoints WHERE service_id=?")
-                        .bind(&id)
-                        .execute(&mut *transaction)
-                        .await?;
-                    sqlx::query("DELETE FROM services WHERE id=?")
-                        .bind(&id)
-                        .execute(&mut *transaction)
-                        .await?;
-                    sqlx::query("DELETE FROM grants WHERE service_id=?")
-                        .bind(&id)
-                        .execute(&mut *transaction)
-                        .await?;
-                    state.commit(transaction).await?;
-                    let tasks = state.collect_flows(None, Some(&id), None);
-                    if let Some(runtime) = &state.transport {
-                        runtime.close_provided_service(&id, None);
-                    }
-                    Ok(tasks)
-                })
+        self.execute_and_drain(move |state| {
+            Box::pin(async move {
+                let mut transaction = state.pool.begin().await?;
+                sqlx::query("DELETE FROM services WHERE id=?")
+                    .bind(&id)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("DELETE FROM grants WHERE service_id=?")
+                    .bind(&id)
+                    .execute(&mut *transaction)
+                    .await?;
+                state.commit(transaction).await?;
+                Ok(((), state.retire_provided_service(&id, None)))
             })
-            .await?;
-        drain(tasks).await;
+        })
+        .await?;
         self.directory_changed(None);
         Ok(())
     }
@@ -298,15 +292,16 @@ impl Node {
         let peer = peer.to_owned();
         self.execute(move |state| {
             Box::pin(async move {
-                let pairing_id = require_pair(&state.pool, &peer).await?;
+                let (pairing_id, _) = require_pair(&state.pool, &peer).await?;
                 let rows = sqlx::query("SELECT s.*,g.expires_at FROM services s JOIN grant_status g ON g.service_id=s.id WHERE g.peer_id=? AND g.pairing_id=? AND g.enabled=1 AND g.target_generation=s.target_generation")
                     .bind(peer)
                     .bind(pairing_id)
                     .fetch_all(&state.pool)
                     .await?;
                 let mut services = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    services.push(state.published_service(row, row.try_get("expires_at")?).await?);
+                let selected = load_services(&state.pool, &rows).await?;
+                for (service, row) in selected.into_iter().zip(rows) {
+                    services.push(state.published_service(service, row.try_get("expires_at")?).await?);
                 }
                 Ok(services)
             })
@@ -318,10 +313,9 @@ impl Node {
 impl super::runtime::State {
     pub(super) async fn published_service(
         &self,
-        row: &sqlx::sqlite::SqliteRow,
+        service: Service,
         expires_at: Option<i64>,
     ) -> Result<RemoteService> {
-        let service = read_service(&self.pool, row).await?;
         let adapter = if let Some(binding) = service.adapter {
             Some(
                 super::adapters::package(&self.pool, &binding.digest)
@@ -332,6 +326,7 @@ impl super::runtime::State {
             None
         };
         Ok(RemoteService {
+            enabled: service.enabled,
             adapter,
             link_mode: service.link_mode,
             parallel: service.parallel,
@@ -350,68 +345,68 @@ async fn read_services(pool: &SqlitePool) -> Result<Vec<Service>> {
     let rows = sqlx::query("SELECT * FROM services ORDER BY name,id")
         .fetch_all(pool)
         .await?;
-    let mut services = Vec::with_capacity(rows.len());
-    for row in &rows {
-        services.push(read_service(pool, row).await?);
-    }
-    Ok(services)
+    load_services(pool, &rows).await
 }
 
-fn kind_value(kind: ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Port => "port",
-        ServiceKind::Service => "service",
-        ServiceKind::Program => "program",
-    }
+async fn service_by_id(pool: &SqlitePool, id: &str) -> Result<Service> {
+    let row = sqlx::query("SELECT * FROM services WHERE id=?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(CoreError::not_found)?;
+    read_service(pool, &row).await
 }
 
-pub(super) fn binding(row: &sqlx::sqlite::SqliteRow) -> Result<Option<AdapterBinding>> {
+pub(super) async fn read_service(pool: &SqlitePool, row: &SqliteRow) -> Result<Service> {
+    let endpoints =
+        sqlx::query_as("SELECT * FROM service_endpoints WHERE service_id=? ORDER BY rowid")
+            .bind(row.try_get::<&str, _>("id")?)
+            .fetch_all(pool)
+            .await?;
+    service_from_row(row, endpoints)
+}
+
+// Only fetch targets from the caller's selection. The service order comes
+// from that selection, and rowid preserves the primary channel within each.
+pub(super) async fn load_services(pool: &SqlitePool, rows: &[SqliteRow]) -> Result<Vec<Service>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = rows
+        .iter()
+        .map(|row| row.try_get::<&str, _>("id"))
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    let targets = sqlx::query(
+        "SELECT * FROM service_endpoints WHERE service_id IN (SELECT value FROM json_each(?))
+         ORDER BY service_id, rowid",
+    )
+    .bind(Json(&ids))
+    .fetch_all(pool)
+    .await?;
+    let mut grouped = HashMap::<&str, Vec<ServiceEndpoint>>::new();
+    for row in &targets {
+        grouped
+            .entry(row.try_get("service_id")?)
+            .or_default()
+            .push(ServiceEndpoint::from_row(row)?);
+    }
+    rows.iter()
+        .zip(ids)
+        .map(|(row, id)| service_from_row(row, grouped.remove(id).unwrap_or_default()))
+        .collect()
+}
+
+pub(super) fn binding(row: &SqliteRow) -> Result<Option<AdapterBinding>> {
     Ok(row
-        .try_get::<Option<sqlx::types::Json<AdapterBinding>>, _>("adapter")?
+        .try_get::<Option<Json<AdapterBinding>>, _>("adapter")?
         .map(|v| v.0))
 }
 
-pub(super) async fn read_service(
-    pool: &SqlitePool,
-    row: &sqlx::sqlite::SqliteRow,
-) -> Result<Service> {
-    let id: String = row.try_get("id")?;
-    let kind = match row.try_get::<&str, _>("kind")? {
-        "port" => ServiceKind::Port,
-        "service" => ServiceKind::Service,
-        "program" => ServiceKind::Program,
-        _ => return Err(CoreError::internal()),
-    };
+fn service_from_row(row: &SqliteRow, endpoints: Vec<ServiceEndpoint>) -> Result<Service> {
     Ok(Service {
-        endpoints: read_endpoints(pool, &id).await?,
-        adapter: binding(row)?,
-        id,
-        name: row.try_get("name")?,
-        kind,
-        program: row
-            .try_get::<Option<sqlx::types::Json<ProgramSelector>>, _>("program")?
-            .map(|value| value.0),
-        rule_revision: row.try_get("rule_revision")?,
-        target_generation: row.try_get("target_generation")?,
-        link_mode: row.try_get("link_mode")?,
-        parallel: row.try_get("parallel")?,
+        endpoints,
+        ..Service::from_row(row)?
     })
-}
-
-pub(super) async fn read_endpoints(
-    pool: &SqlitePool,
-    service: &str,
-) -> Result<Vec<ServiceEndpoint>> {
-    sqlx::query("SELECT id,name,target,web_url,state,protocol,channel FROM service_endpoints WHERE service_id=? ORDER BY rowid")
-        .bind(service).fetch_all(pool).await?.iter().map(|row| {
-            let state = match row.try_get::<&str, _>("state")? {
-                "ready" => EndpointState::Ready, "waiting" => EndpointState::Waiting,
-                "needs_mapping" => EndpointState::NeedsMapping, _ => return Err(CoreError::internal()),
-            };
-            Ok(ServiceEndpoint { id: row.try_get("id")?, name: row.try_get("name")?,
-                protocol: row.try_get("protocol")?, channel: row.try_get("channel")?,
-                target: row.try_get("target")?, web_url: row.try_get("web_url")?, state })
-        }).collect()
 }
 
 pub(super) fn remote_endpoints(endpoints: &[ServiceEndpoint]) -> Result<Vec<RemoteEndpoint>> {
@@ -436,13 +431,8 @@ pub(super) async fn put_endpoint(
     service: &str,
     endpoint: &ServiceEndpoint,
 ) -> Result<()> {
-    let state = match endpoint.state {
-        EndpointState::Ready => "ready",
-        EndpointState::Waiting => "waiting",
-        EndpointState::NeedsMapping => "needs_mapping",
-    };
     sqlx::query("INSERT INTO service_endpoints(id,service_id,name,target,web_url,state,protocol,channel) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,target=excluded.target,web_url=excluded.web_url,state=excluded.state,protocol=excluded.protocol,channel=excluded.channel")
         .bind(&endpoint.id).bind(service).bind(&endpoint.name).bind(&endpoint.target)
-        .bind(&endpoint.web_url).bind(state).bind(endpoint.protocol).bind(&endpoint.channel).execute(&mut **tx).await?;
+        .bind(&endpoint.web_url).bind(&endpoint.state).bind(endpoint.protocol).bind(&endpoint.channel).execute(&mut **tx).await?;
     Ok(())
 }

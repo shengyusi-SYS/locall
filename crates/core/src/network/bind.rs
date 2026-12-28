@@ -31,34 +31,24 @@ impl Network {
                     },
                 ));
         }
-        if port != 0 || self.routes.strict() {
+        if port != 0 {
             builder = builder.clear_ip_transports();
-            let mut added = false;
+            let ips = self.ips();
             for v4 in [true, false] {
-                if !self.routes.enabled(v4) {
-                    continue;
-                }
-                let required = !added
-                    || self.routes.strict()
-                    || self.ips().iter().any(|ip| ip.is_ipv4() == v4);
+                let required = v4 || ips.iter().any(IpAddr::is_ipv6);
                 builder = builder
                     .bind_addr_with_opts(
                         wildcard(v4, port),
                         BindOpts::default().set_is_required(required),
                     )
                     .map_err(|_| CoreError::invalid("Invalid UDP listen address"))?;
-                added = true;
-            }
-            if !added {
-                return Err(unavailable());
             }
         }
         Ok(builder)
     }
 
     pub(crate) fn route_source(&self, target: SocketAddr) -> io::Result<IpAddr> {
-        let socket = Socket::new(Domain::for_address(target), Type::DGRAM, None)?;
-        self.routes.bind(&socket, target.is_ipv4(), None)?;
+        let socket = self.routes.udp(target, None)?;
         socket.connect(&target.into())?;
         socket
             .local_addr()?
@@ -76,8 +66,7 @@ impl Network {
         let target = self
             .peer_socket(target)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let socket = Socket::new(Domain::for_address(target), Type::DGRAM, None)?;
-        self.routes.bind(&socket, target.is_ipv4(), source)?;
+        let socket = self.routes.udp(target, source)?;
         if let Some(ip) = source {
             let mut local = SocketAddr::new(ip, 0);
             // iroh exposes the local IP without the zone required for a link-local bind.
@@ -106,9 +95,6 @@ impl Network {
     pub(crate) fn tcp_listeners(&self, port: u16) -> io::Result<Vec<TcpListener>> {
         let mut listeners = Vec::new();
         for v4 in [true, false] {
-            if !self.routes.enabled(v4) {
-                continue;
-            }
             let socket = match self.routes.tcp(v4, None) {
                 Ok(socket) => socket,
                 Err(_)
@@ -127,8 +113,7 @@ impl Network {
             #[cfg(windows)]
             let local = self
                 .routes
-                .interfaces
-                .borrow()
+                .interfaces()
                 .select(&self.routes.policy, v4)
                 .and_then(|nic| nic.source(v4))
                 .map(|ip| SocketAddr::new(ip, port))
@@ -145,11 +130,28 @@ impl Network {
     }
 
     pub(crate) async fn connect_tcp(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        let stream = self
-            .routes
-            .tcp(target.is_ipv4(), None)?
-            .connect(target)
-            .await?;
+        self.connect_socket(self.outbound_socket(target, None)?, target)
+            .await
+    }
+
+    pub(crate) fn outbound_socket(
+        &self,
+        target: SocketAddr,
+        source: Option<IpAddr>,
+    ) -> io::Result<TcpSocket> {
+        let socket = self.routes.tcp(target.is_ipv4(), source)?;
+        if let Some(ip) = source {
+            socket.bind(SocketAddr::new(ip, 0))?;
+        }
+        Ok(socket)
+    }
+
+    pub(crate) async fn connect_socket(
+        &self,
+        socket: TcpSocket,
+        target: SocketAddr,
+    ) -> io::Result<TcpStream> {
+        let stream = socket.connect(target).await?;
         if self.routes.strict() && !self.source_permitted(stream.local_addr()?.ip()) {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
@@ -158,8 +160,10 @@ impl Network {
 }
 
 impl Routes {
-    fn enabled(&self, v4: bool) -> bool {
-        !self.strict() || self.interfaces.borrow().select(&self.policy, v4).is_some()
+    pub(super) fn udp(&self, addr: SocketAddr, source: Option<IpAddr>) -> io::Result<Socket> {
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+        self.bind(&socket, addr.is_ipv4(), source)?;
+        Ok(socket)
     }
 
     pub(super) fn tcp(&self, v4: bool, source: Option<IpAddr>) -> io::Result<TcpSocket> {
@@ -172,20 +176,27 @@ impl Routes {
         Ok(socket)
     }
 
-    pub(super) fn bind(&self, socket: &Socket, v4: bool, source: Option<IpAddr>) -> io::Result<()> {
+    fn bind(&self, socket: &Socket, v4: bool, source: Option<IpAddr>) -> io::Result<()> {
         if self.policy == Egress::System
             || (!self.strict() && source.is_some() && source == self.bind_ip)
         {
             return Ok(());
         }
-        let list = self.interfaces.borrow();
-        let Some(nic) = list.select(&self.policy, v4) else {
+        let list = self.interfaces();
+        // A wildcard endpoint keeps both address families. Binding to the
+        // device before it gets an IPv6 address lets it pick IPv6 up later.
+        let Some(nic) = list.binding(&self.policy, v4) else {
             return if self.strict() {
                 Err(io::ErrorKind::AddrNotAvailable.into())
             } else {
                 Ok(())
             };
         };
+        if self.strict()
+            && source.is_some_and(|ip| !ip.is_unspecified() && !nic.addresses.contains(&ip))
+        {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         match bind_device(socket, nic, v4) {
             Err(error) if !self.strict() => {
                 tracing::debug!(%error, "Using the system network for this socket");
@@ -202,7 +213,7 @@ impl ClientNetwork for Routes {
     }
 
     fn allows_local_ip(&self, ip: IpAddr) -> bool {
-        let list = self.interfaces.borrow();
+        let list = self.interfaces();
         list.select(&self.policy, ip.is_ipv4())
             .map_or(!self.strict(), |nic| nic.addresses.contains(&ip))
     }
@@ -212,9 +223,15 @@ impl ClientNetwork for Routes {
     }
 
     fn http_client(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         {
-            let list = self.interfaces.borrow();
+            // reqwest uses device binding for HTTP. Retain Android's default
+            // routing for the unconstrained OS-preferred mode.
+            #[cfg(target_os = "android")]
+            if !self.strict() {
+                return builder;
+            }
+            let list = self.interfaces();
             if let Some(nic) = list
                 .select(&self.policy, true)
                 .or_else(|| list.select(&self.policy, false))

@@ -29,6 +29,20 @@
 .link-ports .mantine-Accordion-content { padding-inline: 6px; }
 .link-ports th { font-weight: 500; }
 .link-ports th:first-child { width: 44%; }
+.port-select { display: flex; align-items: center; gap: 4px; min-height: 44px; }
+.port-select svg { flex-shrink: 0; }
+.port-select[aria-expanded="true"] { color: var(--accent); }
+.tcp-metrics {
+  margin: 0 0 6px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+  background: var(--canvas);
+  border-radius: 10px;
+}
+.tcp-metrics dt { color: var(--secondary); }
+.tcp-metrics dd { margin: 2px 0 0; font-weight: 550; }
 .path-toolbar .mantine-Button-root { flex: auto; min-width: 0; }
 .link-strategy { color: var(--accent); }
 .link-analysis .mantine-Button-root { min-height: 42px; height: auto; padding: 7px 10px; }
@@ -36,16 +50,26 @@
 .link-option { display: grid; grid-template-columns: minmax(0,1fr) fit-content(36%) auto; align-items: center; gap: 4px 12px; }
 .link-option .path-buttons { justify-self: end; }
 .tcp-attempt { background: var(--canvas); padding: 10px 12px; border-radius: 10px; }
+.ipv6-route { font-size: var(--mantine-font-size-xs); }
+.ipv6-route dl { display: grid; grid-template-columns: fit-content(38%) minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.ipv6-route dt, .ipv6-route summary { color: var(--secondary); }
+.ipv6-route dd { margin: 0; }
+.ipv6-route .inline-details > .mantine-Stack-root { padding-inline-start: 19px; }
 .link-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .link-no-data { text-align: center; padding-block: 10px; }
 .link-analysis .mantine-LineChart-root { color: var(--secondary); }
 .link-analysis .mantine-ChartsTooltip-root { background: var(--surface); border: 0; }
+@container link (max-width: 23rem) {
+  .ipv6-route dl { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
+  .ipv6-route dd + dt { margin-block-start: 4px; }
+}
 @container link (max-width: 28rem) {
   .link-option { grid-template-columns: minmax(0,1fr) fit-content(43%); gap: 4px 8px; }
   .link-option .path-buttons { grid-column: 1 / -1; }
   .link-analysis .mantine-Button-root { min-height: 44px; }
 }
 @container link (max-width: 20rem) {
+  .tcp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .link-analysis .mantine-Button-section[data-position="left"] { display: none; }
   .link-current { padding: 12px; gap: 10px 8px; }
   .link-analysis .mantine-Accordion-content { padding-inline: 10px; }

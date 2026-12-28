@@ -14,7 +14,7 @@ pub use adapter::{
 };
 pub use error::{CoreError, Result};
 pub use model::*;
-pub use network::{Egress, InterfaceKind, LocalEgress, NetworkInterfaces};
-pub use node::runtime::OpenPermit;
+pub use network::{CellularPolicy, Egress, InterfaceKind, LocalEgress, NetworkInterfaces};
+pub use node::runtime::{OpenPermit, RuntimeStatus};
 pub use node::{Node, NodeConfig, SHARE_LINK_PREFIX, decode_share_link};
 pub use shares::*;

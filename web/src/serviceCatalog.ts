@@ -1,7 +1,7 @@
 import { t } from './i18n';
 import type { Entry, NodeView, ProvidedService, RemoteService, Service, ServiceConnection } from './api/types';
 import type { deviceOptions } from './deviceNames';
-import { activeFlows, entryAddress, entryPresentation, entrySummary, formatEndpoint, serviceConnection, serviceConnectionLabel } from './servicePresentation';
+import { activeFlows, disabledLabel, entryAddress, entryPresentation, entrySummary, formatEndpoint, serviceConnection, serviceConnectionLabel } from './servicePresentation';
 
 export type DeviceOption = ReturnType<typeof deviceOptions>[number];
 
@@ -25,6 +25,7 @@ interface Source {
 
 export interface ReceivedService extends Source {
   device: string;
+  disabled: boolean;
   primary?: Entry;
   actionEntry?: Entry;
   adapterId?: string;
@@ -77,6 +78,7 @@ function portSummary(entries: Entry[], missing: RemoteService['endpoints'], prim
 function receivedItem(source: Source, peer: DeviceOption | undefined, scoped: boolean, node?: NodeView): ReceivedService {
   const { entries, remote, serviceId, peerId } = source;
   const first = entries[0];
+  const disabled = disabledLabel(first?.service_enabled, first?.provider_enabled ?? remote?.enabled);
   const device = peer?.label ?? first?.peer_name ?? peerId.slice(0, 8);
   const connection = serviceConnection(node, 'outgoing', peerId, serviceId);
   const adapterId = remote?.adapter?.id ?? first?.adapter_id ?? undefined;
@@ -97,19 +99,21 @@ function receivedItem(source: Source, peer: DeviceOption | undefined, scoped: bo
     description: [!scoped && device, ports].filter(Boolean).join(' · '),
     address: primary ? entryAddress(primary) : (!adapterId && first ? t('catalog.entries', { count: entries.length }) : undefined),
     web: Boolean(entries.some((entry) => entry.web_url) || missing.some((ep) => ep.web_url)),
-    status: first ? entrySummary(entries, node, readyLabel) : needsApproval ? t('adapter.pending')
-      : available ? t('catalog.new') : mapping ? t('catalog.waiting') : t('entry.waiting'),
-    active: !!activeFlows(connection),
-    issue: issue || (!first && mapping && !available),
+    status: disabled || (first ? entrySummary(entries, node, readyLabel) : needsApproval ? t('adapter.pending')
+      : available ? t('catalog.new') : mapping ? t('catalog.waiting') : t('entry.waiting')),
+    active: !disabled && !!activeFlows(connection),
+    issue: !disabled && (issue || (!first && mapping && !available)),
   };
-  return { ...source, device, primary, actionEntry, adapterId, needsApproval, missing, connection, summary, peerUnavailable };
+  return { ...source, device, disabled: !!disabled, primary, actionEntry, adapterId, needsApproval, missing, connection, summary, peerUnavailable };
 }
 
 type ServiceStatus = {
+  enabled?: boolean;
   endpoints: Pick<Service['endpoints'][number], 'state'>[];
 };
 
-export function localServiceIssue({ endpoints }: ServiceStatus) {
+export function localServiceIssue({ enabled, endpoints }: ServiceStatus) {
+  if (enabled === false) return { issue: '', action: 'details' } as const;
   const ready = endpoints.filter((ep) => ep.state === 'ready').length;
   const mapping = endpoints.some((ep) => ep.state === 'needs_mapping');
   const issue = mapping ? t('catalog.confirm') : !ready ? t('service.waiting')
@@ -119,7 +123,7 @@ export function localServiceIssue({ endpoints }: ServiceStatus) {
 
 function localItem(service: ProvidedService, peerId: string | undefined, node?: NodeView): LocalService {
   const { endpoints, shared_with: users } = service;
-  const active = users.filter(({ peer_id }) => (!peerId || peerId === peer_id)
+  const active = users.filter(({ peer_id }) => service.enabled !== false && (!peerId || peerId === peer_id)
     && activeFlows(serviceConnection(node, 'incoming', peer_id, service.id)));
   const { issue, action } = localServiceIssue(service);
   const usage = peerId ? t(active.length ? 'catalog.active' : 'catalog.shared')
@@ -134,7 +138,7 @@ function localItem(service: ProvidedService, peerId: string | undefined, node?: 
       web: endpoints.some((ep) => ep.web_url),
       address: endpoints.length === 1 ? endpoints[0].target
         : endpoints.length ? t(service.adapter ? 'service.channels' : 'catalog.ports', { count: endpoints.length }) : undefined,
-      status: issue, issue: Boolean(issue), active: Boolean(active.length),
+      status: disabledLabel(service.enabled) || issue, issue: Boolean(issue), active: Boolean(active.length),
     },
   };
 }

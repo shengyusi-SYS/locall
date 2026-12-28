@@ -9,7 +9,7 @@ use std::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use iroh::{Endpoint, EndpointAddr, TransportAddr, Watcher};
 use tokio::{
-    sync::{Notify, mpsc, watch},
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 use url::Url;
@@ -35,11 +35,8 @@ fn invalid() -> CoreError {
 
 fn parse(value: &str) -> Result<Server> {
     let url = Url::parse(value).map_err(|_| invalid())?;
-    if !url.username().is_empty()
-        || url.password().is_some()
+    if crate::node::settings::has_credentials_or_parameters(&url)
         || url.port() == Some(0)
-        || url.query().is_some()
-        || url.fragment().is_some()
         || !matches!(url.path(), "" | "/")
     {
         return Err(invalid());
@@ -107,7 +104,6 @@ impl TransportRuntime {
 
 #[derive(Default)]
 pub(super) struct Observations {
-    reset: Notify,
     mapped: watch::Sender<BTreeSet<SocketAddr>>,
 }
 
@@ -118,10 +114,6 @@ impl Observations {
             mapped.iter().any(SocketAddr::is_ipv4),
             mapped.iter().any(SocketAddr::is_ipv6),
         )
-    }
-
-    pub(super) fn reset(&self) {
-        self.reset.notify_one();
     }
 
     pub(super) async fn wait_for_first(&self) {
@@ -177,7 +169,6 @@ async fn run(
         let mut current = BTreeMap::new();
         loop {
             tokio::select! {
-                _ = observations.reset.notified() => break,
                 change = epoch.updated() => match change {
                     Ok(_) => break,
                     Err(_) => return,
@@ -432,7 +423,7 @@ mod tests {
             let mut invite = EndpointAddr::new(ep.id());
             observations.include_in(&mut invite);
             assert_eq!(invite.ip_addrs().next(), Some(&mapped));
-            observations.reset();
+            ep.rebind_network().await;
             while addresses.get().ip_addrs().any(|addr| *addr == mapped) {
                 addresses.updated().await.unwrap();
             }

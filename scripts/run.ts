@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 
 export const root = resolve(import.meta.dir, '..');
 export const artifacts = resolve(root, 'artifacts');
+export const cargoTargetDir = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
 export const bun = process.execPath;
 
 type Options = { cwd?: string; env?: NodeJS.ProcessEnv };

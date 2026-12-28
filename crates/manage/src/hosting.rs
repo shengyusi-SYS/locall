@@ -18,8 +18,43 @@ pub struct SettingsView {
     pub management_pending: bool,
 }
 
+const STARTUP_UNAVAILABLE: &str = "This device does not support automatic startup";
+
 impl AppState {
-    pub(crate) async fn settings_view(&self, settings: Settings) -> SettingsView {
+    fn native_startup_supported(&self) -> bool {
+        self.config.native_host && cfg!(target_os = "android")
+    }
+
+    pub(crate) async fn hosting_status(&self) -> Result<HostingState, ApiError> {
+        if let Some(host) = &self.config.desktop_host {
+            return host.status().await;
+        }
+        let supported = self.native_startup_supported();
+        Ok(HostingState {
+            supported,
+            enabled: self.node.settings().await?.start_on_boot,
+            reason: (!supported).then(|| STARTUP_UNAVAILABLE.into()),
+        })
+    }
+
+    pub(crate) async fn set_startup(&self, enabled: bool) -> Result<HostingState, ApiError> {
+        self.apply_settings(UpdateSettings {
+            start_on_boot: Some(enabled),
+            ..Default::default()
+        })
+        .await?;
+        Ok(HostingState {
+            supported: true,
+            enabled,
+            reason: None,
+        })
+    }
+
+    pub(crate) async fn settings_view(&self, mut settings: Settings) -> SettingsView {
+        if let Some(host) = &self.config.desktop_host {
+            // Settings are polled. Only /hosting explicitly refreshes OS registration.
+            settings.start_on_boot = host.last_registration().await;
+        }
         SettingsView {
             management_pending: !self.config.native_host
                 && settings.management_listen.parse().ok() != Some(self.config.listen),
@@ -28,7 +63,10 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn apply_settings(&self, input: UpdateSettings) -> Result<Settings, ApiError> {
+    pub(crate) async fn apply_settings(
+        &self,
+        mut input: UpdateSettings,
+    ) -> Result<Settings, ApiError> {
         if let Some(listen) = &input.management_listen {
             let mut next = self.config.clone();
             next.listen = listen.parse().map_err(|_| {
@@ -41,42 +79,40 @@ impl AppState {
                 )
             })?;
         }
-        let startup = input.start_on_boot;
+        let mut registration = None;
+        if let Some(enabled) = input.start_on_boot {
+            // Report invalid settings before checking or changing OS registration.
+            self.node.validate_settings(&input).await?;
+            if let Some(host) = &self.config.desktop_host {
+                registration = Some((host.clone(), enabled));
+                input.start_on_boot = None;
+            } else if !self.native_startup_supported() {
+                return Err(ApiError::new("HOST_UNAVAILABLE", STARTUP_UNAVAILABLE));
+            }
+        }
         // Native startup follows the authenticated response and foreground-service promotion.
         let reconcile = input
             .keep_running
             .is_some_and(|enabled| !enabled || !self.config.native_host);
-        if startup.is_some() {
-            self.node.validate_settings(&input).await?;
-        }
         let node = self.node.clone();
         let save = async move {
-            let update = node.update_settings(input).await?;
-            if reconcile {
-                node.reconcile_runtime().await?;
-            }
-            Ok(update)
+            let saved = if reconcile {
+                node.apply_runtime_settings(input).await?
+            } else {
+                node.update_settings(input).await?
+            };
+            Ok(saved)
         };
-        match (startup, &self.config.desktop_host) {
-            (Some(enabled), Some(host)) => {
-                let host = host.clone();
-                // Keep registration and the corresponding save together on disconnect.
-                tokio::spawn(async move {
-                    let _guard = host.boot_lock.lock().await;
-                    host.set_enabled(enabled).await?;
-                    save.await
-                })
-                .await
-                .map_err(|_| ApiError::internal())?
-            }
-            (Some(_), None) if !(self.config.native_host && cfg!(target_os = "android")) => {
-                Err(ApiError::new(
-                    "HOST_UNAVAILABLE",
-                    "This device does not support automatic startup",
-                ))
-            }
-            _ => save.await,
-        }
+        let Some((host, enabled)) = registration else {
+            return save.await;
+        };
+        // Finish a supervisor change and the remaining settings even on disconnect.
+        tokio::spawn(async move {
+            host.set_enabled(enabled).await?;
+            save.await
+        })
+        .await
+        .map_err(|_| ApiError::internal())?
     }
 }
 
@@ -88,10 +124,10 @@ pub struct DesktopHost {
     web_dir: PathBuf,
     config_file: Option<PathBuf>,
     name: String,
-    boot_lock: Arc<Mutex<()>>,
+    registration: Arc<Mutex<Option<bool>>>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct HostingState {
     pub supported: bool,
     pub enabled: bool,
@@ -118,12 +154,28 @@ impl DesktopHost {
             web_dir,
             config_file,
             name,
-            boot_lock: Arc::default(),
+            registration: Arc::default(),
         }
     }
 
     pub async fn status(&self) -> Result<HostingState, ApiError> {
-        let _guard = self.boot_lock.lock().await;
+        let mut registration = self.registration.lock().await;
+        let status = self.read_status().await?;
+        *registration = Some(status.enabled);
+        Ok(status)
+    }
+
+    async fn last_registration(&self) -> bool {
+        let mut registration = self.registration.lock().await;
+        if registration.is_none()
+            && let Ok(status) = self.read_status().await
+        {
+            *registration = Some(status.enabled);
+        }
+        registration.unwrap_or(false)
+    }
+
+    async fn read_status(&self) -> Result<HostingState, ApiError> {
         let supported = self.supported().await;
         Ok(HostingState {
             supported,
@@ -143,6 +195,7 @@ impl DesktopHost {
     }
 
     async fn set_enabled(&self, enabled: bool) -> Result<(), ApiError> {
+        let mut registration = self.registration.lock().await;
         if !self.supported().await {
             return Err(ApiError::new(
                 "HOST_UNAVAILABLE",
@@ -155,10 +208,13 @@ impl DesktopHost {
             (false, true) => "enable-boot",
             (false, false) => "disable-boot",
         };
+        *registration = None;
         let result = self.action(action).await;
         // A supervisor can change registration even when the command reports an error.
         let actual = self.boot_enabled().await?;
-        if result.is_err() || actual != enabled {
+        *registration = Some(actual);
+        if actual != enabled {
+            result?;
             return Err(ApiError::new(
                 "HOST_UNAVAILABLE",
                 if actual {

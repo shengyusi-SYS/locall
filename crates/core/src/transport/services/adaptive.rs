@@ -102,10 +102,20 @@ impl Quality {
         self.next_check = None;
     }
 
-    fn compared(&mut self, rate: u64) {
+    // Both ends apply the same cooldown. Only a comparable transfer can
+    // suppress another review after that cooldown.
+    pub(super) fn selected(&mut self, choice: &AdaptivePath) {
+        if choice.compared_bytes_per_second.is_none()
+            && !matches!(
+                choice.reason,
+                PathDecisionReason::Inconclusive | PathDecisionReason::Realtime
+            )
+        {
+            return;
+        }
         self.streak = 0;
         self.review = Review::Idle;
-        self.transfer.compared(rate);
+        self.transfer = bandwidth::Transfer::after_trial(choice.compared_bytes_per_second);
         self.next_check = Some(Instant::now() + RECHECK);
     }
 
@@ -294,7 +304,10 @@ impl TransportRuntime {
             let result = match action {
                 Action::Select(id) => {
                     selection
-                        .switch(id.to_string(), PathDecisionReason::Latency)
+                        .switch(AdaptivePath::new(
+                            id.to_string(),
+                            PathDecisionReason::Latency,
+                        ))
                         .await
                 }
                 Action::Notify(review) => {
@@ -321,9 +334,10 @@ impl TransportRuntime {
 impl Selection<'_> {
     fn current(&self) -> bool {
         self.session.connection.close_reason().is_none()
-            && self.session.automatic_route().is_some_and(|(p, r)| {
-                p == self.previous && r.id == self.route.id && r.same_exit(&self.route.exit)
-            })
+            && self
+                .session
+                .automatic_route()
+                .is_some_and(|(p, r)| p == self.previous && r.same_primary(&self.route))
     }
 
     fn valid(&self) -> bool {
@@ -331,14 +345,14 @@ impl Selection<'_> {
     }
 
     // Negotiation and sampling never hold up a manual selection.
-    async fn switch(&mut self, id: String, reason: PathDecisionReason) -> Result<()> {
+    async fn switch(&mut self, choice: AdaptivePath) -> Result<()> {
         let _change = self.session.routing.changes.lock().await;
         if self.runtime.measurement_busy() || !self.valid() {
             return Err(unavailable());
         }
-        self.session.eligible(&id)?;
+        self.session.eligible(&choice.id)?;
         let preference = PathPreference {
-            adaptive: Some(AdaptivePath { id, reason }),
+            adaptive: Some(choice),
             ..self.previous.clone()
         };
         self.runtime
@@ -362,8 +376,8 @@ impl Selection<'_> {
         let current = self.route.path;
         let probes = self
             .session
-            .probe_paths(self.node, |p| {
-                strategy.probes(current, p.route.path, p.selected, review)
+            .probe_paths(self.node, |kind, selected| {
+                strategy.probes(current, kind, selected, review)
             })
             .await?;
         if review == PathReview::Latency {
@@ -391,8 +405,11 @@ impl Selection<'_> {
         if let Some(id) = winner
             && confirmed
         {
-            self.switch(id.to_string(), self.previous.strategy.selection_reason())
-                .await?;
+            self.switch(AdaptivePath::new(
+                id.to_string(),
+                self.previous.strategy.selection_reason(),
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -427,6 +444,34 @@ mod tests {
     };
 
     #[test]
+    fn an_incomplete_trial_allows_the_same_stalled_transfer_to_retry_after_cooldown() {
+        let mut quality = Quality::default();
+        let mut sample = OBSERVATION;
+        sample.demand.blocked = true;
+        let now = Instant::now();
+        for reason in [
+            PathDecisionReason::Inconclusive,
+            PathDecisionReason::Realtime,
+        ] {
+            quality.selected(&AdaptivePath::new("0".into(), reason));
+            for _ in 0..2 {
+                assert!(quality.observe(sample, now).is_none());
+            }
+            assert!(matches!(
+                quality.observe(sample, now + RECHECK * 2),
+                Some(Action::Compare(PathReview::Delivery))
+            ));
+        }
+
+        let mut choice = AdaptivePath::new("0".into(), PathDecisionReason::Restored);
+        choice.compared_bytes_per_second = Some(sample.window.bytes_per_second);
+        quality.selected(&choice);
+        for _ in 0..2 {
+            assert!(quality.observe(sample, now + RECHECK * 2).is_none());
+        }
+    }
+
+    #[test]
     fn a_steady_transfer_is_not_repeatedly_moved_between_transports() {
         let mut transfer = bandwidth::Transfer::default();
         let sample = |t: &mut bandwidth::Transfer, rate| {
@@ -443,7 +488,7 @@ mod tests {
             assert!(!sample(&mut transfer, rate));
         }
         assert!(sample(&mut transfer, 100_000));
-        transfer.compared(100_000);
+        transfer = bandwidth::Transfer::after_trial(Some(100_000));
         for rate in [100_000, 92_000, 80_000, 62_000] {
             assert!(!sample(&mut transfer, rate));
         }
@@ -540,7 +585,11 @@ mod tests {
             q.observe(sample, now),
             Some(Action::Select(PathId::MAX))
         ));
-        q.compared(100_000);
+        q.selected(&AdaptivePath {
+            id: "0".into(),
+            reason: PathDecisionReason::Delivery,
+            compared_bytes_per_second: Some(100_000),
+        });
         for _ in 0..3 {
             assert!(q.observe(sample, now + RECHECK * 2).is_none());
         }

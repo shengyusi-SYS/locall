@@ -8,7 +8,7 @@ import { IconPencil } from '@tabler/icons-react';
 import { api, read } from '../api/client';
 import { monitorUrl } from '../linkMonitor';
 import { defaultDirectPort } from '../networkDraft';
-import { devicesQuery, nodeQuery, useRefreshDirectory } from '../api/queries';
+import { devicesQuery, nodeQuery, saveDevice, useRefreshDirectory } from '../api/queries';
 import type { Device } from '../api/types';
 import { activeFlows, egressFallback, interfaceLabel } from '../servicePresentation';
 import { DeviceAliasDialog } from '../components/DeviceNaming';
@@ -26,13 +26,8 @@ function FixedAddresses({ device, onClose }: { device: Device; onClose: () => vo
   const addresses = draft.split('\n').map((address) => address.trim()).filter(Boolean);
   const unchanged = initial === addresses.join('\n');
   const save = useMutation({
-    mutationFn: () => read(api.PUT('/api/v1/devices/{peer_id}/addresses', {
-      params: { path: { peer_id: device.peer_id } }, body: addresses,
-    })),
-    onSuccess: (updated) => {
-      client.setQueryData(devicesQuery.queryKey, (items) => items?.map((item) => item.peer_id === device.peer_id ? updated : item));
-      onClose();
-    },
+    mutationFn: () => saveDevice(client, device.peer_id, { addresses }),
+    onSuccess: onClose,
   });
   return <FormModal title={t('device.addresses')} opened onClose={onClose} submitting={save.isPending}>
     <form onSubmit={(event) => {

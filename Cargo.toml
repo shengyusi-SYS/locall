@@ -4,7 +4,7 @@ default-members = ["crates/daemon"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -25,7 +25,7 @@ clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
-iroh = { git = "https://github.com/shengyusi-SYS/iroh.git", rev = "b69db9980429b984de084f05939da18210121bea", features = ["unstable-custom-transports", "unstable-address-discovery", "unstable-net-report"] }
+iroh = { git = "https://github.com/shengyusi-SYS/iroh.git", rev = "a3d2775adfe6ad3325ce1d0c8c11da92113481b0", features = ["unstable-custom-transports", "unstable-address-discovery", "unstable-net-report"] }
 postcard = { version = "1.2", features = ["alloc", "use-std"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -49,9 +49,9 @@ whoami = "1.6.1"
 tempfile = "3"
 
 [patch.crates-io]
-noq = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
-noq-proto = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
-noq-udp = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a" }
+noq = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "fcf47418b3e9909a2ff38c635c32427c174c9fc4" }
+noq-proto = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "fcf47418b3e9909a2ff38c635c32427c174c9fc4" }
+noq-udp = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "fcf47418b3e9909a2ff38c635c32427c174c9fc4" }
 
 [profile.release]
 lto = "thin"

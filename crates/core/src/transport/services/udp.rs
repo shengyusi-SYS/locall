@@ -2,7 +2,7 @@
 //! half ends it, including when the target changes or a grant is revoked.
 use super::{
     CoreError, Entry, Key, Lease, Node, RecvStream, Response, Result, SendStream, ServiceRequest,
-    StreamAffinity, TransportRuntime, datagrams::Registration, demand::Writer, links::Route,
+    Streams, TransportRuntime, datagrams::Registration, demand::Writer, flow::Flow, links::Route,
     peer_error, send_control,
 };
 use crate::{OpenPermit, Priority, Protocol, adapter};
@@ -190,16 +190,16 @@ impl<'a> Wire<'a> {
     }
 }
 
-impl Lease {
-    async fn copy_udp(&self, mut wire: Wire<'_>, mut local: Local) -> Result<()> {
-        let activity = &self.session.activity;
-        let sender = wire.writer.get_ref().inner.clone();
+impl Flow<'_> {
+    async fn copy_udp(mut self, mut wire: Wire<'_>, mut local: Local) -> Result<()> {
+        let session = self.session;
+        let activity = &session.activity;
         let policy = if wire.registration.is_none() && wire.priority == Priority::Normal {
             Route::affinity
         } else {
             Route::primary
         };
-        self.on_path(sender, policy, async {
+        self.on_path(policy, async {
             // The codec owns partial writes across polls. Backpressure in the
             // reliable direction must not stall the return path or idle expiry.
             let mut writing = None;
@@ -208,7 +208,7 @@ impl Lease {
                     _ = tokio::time::sleep(IDLE) => return Ok(()),
                     packet = local.receive(), if writing.is_none() => {
                         let Some(packet) = packet? else { return Ok(()) };
-                        self.session.udp_activity(wire.priority);
+                        session.udp_activity(wire.priority);
                         if let Some(d) = &wire.registration {
                             d.send(packet, wire.priority)?;
                         } else {
@@ -224,7 +224,7 @@ impl Lease {
                     }
                     packet = Wire::receive(&mut wire.reader, &mut wire.registration) => {
                         let Some(packet) = packet? else { return Ok(()) };
-                        self.session.udp_activity(wire.priority);
+                        session.udp_activity(wire.priority);
                         local.send(&packet).await?;
                         activity.received(packet.len());
                     }
@@ -251,7 +251,7 @@ impl TransportRuntime {
         rx: mpsc::Receiver<Bytes>,
         first: Bytes,
     ) -> Result<()> {
-        let (mut lease, route, request) = self
+        let (lease, request) = self
             .prepare_access(node, entry, async {
                 let (digest, script) = node.client_policy(entry).await?;
                 if let Some((source, channel)) = script {
@@ -263,82 +263,76 @@ impl TransportRuntime {
                 })
             })
             .await?;
-        let session = lease.session.clone();
-        let wire = lease
-            .admit(&entry.endpoint_id, async {
-                let (response, send, recv, prefix) = session
-                    .open_channel(node, request, noq::StreamAffinity::Sticky(route.id))
-                    .await?;
-                let (id, priority, reliable, inspect) = match response {
-                    Response::UdpReady {
-                        session,
+        let session = &lease.session;
+        let (flow, wire) = lease
+            .open(
+                node,
+                entry,
+                request,
+                async |response, (send, recv), prefix| {
+                    let Response::UdpReady {
+                        session: id,
                         priority,
                         reliable,
                         inspect,
-                    } => (session, priority, reliable, inspect),
-                    _ => {
+                    } = response
+                    else {
                         return Err(CoreError::new(
                             "VERSION_UNSUPPORTED",
                             "The other device does not support UDP channels",
                         ));
+                    };
+                    let registration = (!reliable)
+                        .then(|| session.datagrams.register(id))
+                        .transpose()?;
+                    let send = session.pressure.sender.writer(send);
+                    let mut wire = Wire::new(registration, priority, send, recv, prefix);
+                    if let Some(d) = &wire.registration {
+                        d.send(first, priority)?;
+                    } else {
+                        let len = first.len();
+                        wire.writer.send(first).await.map_err(peer_error)?;
+                        session.activity.sent(len);
                     }
-                };
-                let registration = (!reliable)
-                    .then(|| session.datagrams.register(id))
-                    .transpose()?;
-                let send = session.pressure.sender.writer(send);
-                let mut wire = Wire::new(registration, priority, send, recv, prefix);
-                if let Some(d) = &wire.registration {
-                    d.send(first, priority)?;
-                } else {
-                    let len = first.len();
-                    wire.writer.send(first).await.map_err(peer_error)?;
-                    session.activity.sent(len);
-                }
-                if inspect {
-                    wire.accepted().await?;
-                }
-                Ok(wire)
-            })
-            .await?;
-        session.udp_activity(wire.priority);
-        node.record_entry_error(entry, None).await;
-        lease
-            .copy_udp(
-                wire,
-                Local::Source {
-                    socket,
-                    address: source,
-                    rx,
+                    if inspect {
+                        wire.accepted().await?;
+                    }
+                    session.udp_activity(wire.priority);
+                    Ok(wire)
                 },
             )
-            .await
+            .await?;
+        flow.copy_udp(
+            wire,
+            Local::Source {
+                socket,
+                address: source,
+                rx,
+            },
+        )
+        .await
     }
 
     pub(super) async fn serve_udp(
         node: &Node,
-        mut lease: Lease,
+        lease: Lease,
         permit: OpenPermit,
         digest: Option<String>,
-        route: Route,
-        receive: oneshot::Receiver<SendStream>,
-        recv: RecvStream,
+        receive: oneshot::Receiver<Streams>,
     ) -> Result<String> {
-        let session = lease.session.clone();
         let policy = permit.udp_policy(digest).await?;
         let local = Local::target(permit.target).await?;
-        let id = session
+        let id = lease
+            .session
             .next_udp
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| CoreError::new("RESOURCE_LIMIT", "No UDP session IDs left. Reconnect"))?;
         let host = node.clone();
         let target_id = permit.endpoint_id.clone();
         node.spawn_flow(permit, async move {
-            let wire = lease
-                .admit(&target_id, async {
-                    let mut send = receive.await.map_err(|_| CoreError::internal())?;
-                    send.set_affinity(StreamAffinity::Sticky(route.id))
-                        .map_err(peer_error)?;
+            let session = &lease.session;
+            let (flow, wire) = lease
+                .admit(&target_id, receive, async |mut send, recv| {
                     let registration = (!policy.reliable)
                         .then(|| session.datagrams.register(id))
                         .transpose()?;
@@ -365,7 +359,7 @@ impl TransportRuntime {
                     Ok(wire)
                 })
                 .await?;
-            lease.copy_udp(wire, local).await
+            flow.copy_udp(wire, local).await
         })
         .await
     }

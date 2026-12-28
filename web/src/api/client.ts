@@ -62,8 +62,10 @@ const errorMessages: Record<string, ParseKeys> = {
 };
 
 export function errorText(error: unknown): string {
-  if (!(error instanceof ApiError)) return t('error.generic');
-  const { code, message } = error.detail;
+  return error instanceof ApiError ? businessErrorText(error.detail) : t('error.generic');
+}
+
+export function businessErrorText({ code, message }: BusinessError): string {
   const fallback = errorMessages[code];
   if (!message) return t(fallback ?? 'error.internal');
   // Local validation and native bridge errors may already be translated.

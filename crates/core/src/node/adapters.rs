@@ -27,7 +27,7 @@ impl OpenPermit {
             ));
         }
         if let Some(binding) = &self.adapter
-            && binding.digest == *SUNSHINE_DIGEST
+            && binding.is_sunshine()
         {
             return discovery::verify_sunshine(
                 binding.base_port,
@@ -75,14 +75,20 @@ impl Node {
         self.execute(|state| {
             Box::pin(async move {
                 let mut uses = references(&state.pool).await?;
-                let packages = sqlx::query_scalar::<_, Json<AdapterPackage>>(
-                    "SELECT package FROM adapter_packages ORDER BY rowid DESC",
+                let packages = sqlx::query_as::<_, (String, Json<AdapterPackage>)>(
+                    "SELECT digest, package FROM adapter_packages ORDER BY rowid DESC",
                 )
                 .fetch_all(&state.pool)
                 .await?;
-                Ok(std::iter::once(&*SUNSHINE)
-                    .chain(packages.iter().map(|p| &p.0))
-                    .map(|p| p.summary(uses.remove(&p.digest()).unwrap_or_default()))
+                Ok(std::iter::once((&*SUNSHINE_DIGEST, &*SUNSHINE))
+                    .chain(
+                        packages
+                            .iter()
+                            .map(|(digest, package)| (digest, &package.0)),
+                    )
+                    .map(|(digest, package)| {
+                        package.summary(digest.clone(), uses.remove(digest).unwrap_or_default())
+                    })
                     .collect())
             })
         })
@@ -113,12 +119,11 @@ impl Node {
                     .execute(&state.pool)
                     .await?;
                 }
-                Ok(package.summary(
-                    references(&state.pool)
-                        .await?
-                        .remove(&digest)
-                        .unwrap_or_default(),
-                ))
+                let services = references(&state.pool)
+                    .await?
+                    .remove(&digest)
+                    .unwrap_or_default();
+                Ok(package.summary(digest, services))
             })
         })
         .await
@@ -168,7 +173,8 @@ impl Node {
             Box::pin(async move {
                 let service = state
                     .cached_service(&entry.peer_id, &entry.service_id)
-                    .await?;
+                    .await?
+                    .ok_or_else(CoreError::not_found)?;
                 let Some(adapter) = service.adapter else {
                     return Ok((None, None));
                 };

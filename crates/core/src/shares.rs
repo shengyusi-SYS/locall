@@ -50,7 +50,7 @@ pub struct CreatedShareLink {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct ShareLink {
     pub id: String,
     pub service_id: String,
@@ -61,10 +61,11 @@ pub struct ShareLink {
     pub expires_at: Option<i64>,
     pub closed: bool,
     pub ended: bool,
+    #[sqlx(skip)]
     pub claims: Vec<ShareClaim>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct ShareClaim {
     pub peer_id: String,
     pub name: String,

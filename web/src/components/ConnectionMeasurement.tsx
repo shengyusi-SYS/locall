@@ -5,7 +5,8 @@ import { Accordion, Button, Group, Paper, Progress, SegmentedControl, Skeleton, 
 import { notifications } from '@mantine/notifications';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconGauge } from '@tabler/icons-react';
-import { ApiError, api, errorText, read } from '../api/client';
+import { api, ApiError, businessErrorText, errorText, read } from '../api/client';
+import { replaceSnapshot } from '../api/queries';
 import type { components } from '../api/schema';
 import type { Entry, ServiceConnection } from '../api/types';
 import { canMeasure, sampleInterval } from '../linkMonitor';
@@ -45,10 +46,7 @@ export function ConnectionMeasurement(source: Source) {
       body: outgoing ? { kind: 'entry', entry_id: source.entry.id, mode }
         : { kind: 'shared_service', peer_id: source.peer, service_id: source.service, mode },
     })),
-    onSuccess: async (active) => {
-      await client.cancelQueries({ queryKey });
-      client.setQueryData<Summary>(queryKey, (current) => ({ ...current, active, busy: true }));
-    },
+    onSuccess: (active) => replaceSnapshot<Summary>(client, queryKey, (current) => ({ ...current, active, busy: true })),
     onError: () => { void refetch(); },
   });
   const status = useQuery({
@@ -65,7 +63,7 @@ export function ConnectionMeasurement(source: Source) {
   const expired = status.error instanceof ApiError && status.error.detail.code === 'MEASUREMENT_EXPIRED';
   useEffect(() => {
     if (!expired && (!run || run.state === 'running')) return;
-    if (run?.state === 'failed') notifications.show({ color: 'red', message: errorText(new ApiError(0, run.error)) });
+    if (run?.state === 'failed') notifications.show({ color: 'red', message: businessErrorText(run.error) });
     if (run?.state === 'cancelled') notifications.show({ message: t('measure.cancelled') });
     void refetch();
   }, [run, expired, refetch]);

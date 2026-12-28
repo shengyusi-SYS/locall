@@ -10,7 +10,6 @@ use hickory_resolver::{
 };
 use iroh::dns::{self, BoxIter, DnsError, TxtRecordData};
 use n0_error::e;
-use socket2::{Domain, Socket, Type};
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
@@ -69,8 +68,7 @@ impl RuntimeProvider for Sockets {
         }
         let routes = self.routes.clone();
         Box::pin(async move {
-            let socket = Socket::new(Domain::for_address(local), Type::DGRAM, None)?;
-            routes.bind(&socket, local.is_ipv4(), None)?;
+            let socket = routes.udp(local, None)?;
             socket.set_nonblocking(true)?;
             socket.bind(&local.into())?;
             Self::Udp::from_std(socket.into())
@@ -103,7 +101,7 @@ impl ScopedDns {
     fn build(&self) -> Result<Resolver<Sockets>, DnsError> {
         let mut servers = Vec::new();
         {
-            let list = self.routes.interfaces.borrow();
+            let list = self.routes.interfaces();
             for v4 in [true, false] {
                 if let Some(nic) = list.select(&self.routes.policy, v4) {
                     for &ip in &nic.dns {

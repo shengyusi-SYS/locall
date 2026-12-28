@@ -9,7 +9,7 @@ import {
 import { useMediaQuery } from '@mantine/hooks';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { IconAlertCircle, IconAppWindow, IconCheck, IconCopy, IconPlugConnected, IconWorld } from '@tabler/icons-react';
-import { ApiError, errorText } from '../api/client';
+import { businessErrorText, errorText } from '../api/client';
 import { managementQueries } from '../session';
 import type { BusinessError, PeerConnection } from '../api/types';
 import { controlStatus } from '../deviceNames';
@@ -38,15 +38,15 @@ export function ServiceIcon({ web = false, program = false, src }: { web?: boole
   </span>;
 }
 
-export function ErrorNotice({ error }: { error: unknown }) {
-  if (!error) return null;
+export function ErrorNotice(props: { error: unknown } | { detail: BusinessError }) {
+  if ('error' in props && !props.error) return null;
   return <Alert color="red" icon={<IconAlertCircle size={18} />} role="alert">
-    <Text size="sm">{errorText(error)}</Text>
+    <Text size="sm">{'detail' in props ? businessErrorText(props.detail) : errorText(props.error)}</Text>
   </Alert>;
 }
 
 export function ObjectError({ error }: { error?: BusinessError | null }) {
-  return error ? <Text size="xs" c="red" mt={4}>{errorText(new ApiError(0, error))}</Text> : null;
+  return error ? <Text size="xs" c="red" mt={4}>{businessErrorText(error)}</Text> : null;
 }
 
 export function LoadingRows() {
@@ -63,7 +63,7 @@ export function EmptyState({ title, action }: { title: string; action: ReactNode
 
 const labels: Record<string, [ParseKeys, string]> = {
   running: ['status.enabled', 'teal'], stopped: ['status.stopped', 'gray'], starting: ['status.starting', 'blue'],
-  stopping: ['status.stopping', 'yellow'], failed: ['status.error', 'red'],
+  waiting: ['status.waiting', 'orange'], stopping: ['status.stopping', 'yellow'], failed: ['status.error', 'red'],
 };
 export function StatusBadge({ state }: { state: string }) {
   const { t } = useTranslation();
@@ -116,7 +116,6 @@ export function useCommand<T, R>(fn: (value: T) => Promise<R>, done?: () => void
   const client = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    retry: false,
     onSuccess: done,
     onSettled: () => {
       void client.invalidateQueries(managementQueries);

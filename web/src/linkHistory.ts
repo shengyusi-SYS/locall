@@ -1,21 +1,10 @@
-import type { LinkHistory, LinkSample, LocalEgress } from './api/types';
+import type { LinkHistory, LinkSample } from './api/types';
 import { controlRequestError } from './deviceNames';
 import { t } from './i18n';
-import { connectionPathLabel, egressFallback, interfaceLabel } from './servicePresentation';
-
-function sameEgress(a?: LocalEgress | null, b?: LocalEgress | null) {
-  if (!a?.interface_id) return !b?.interface_id;
-  return a.interface_id === b?.interface_id && a.kind === b?.kind;
-}
-
-function sameRoute(a: LinkSample, b: LinkSample) {
-  return a.path_id === b.path_id && a.route?.path === b.route?.path
-    && a.route?.relay_host === b.route?.relay_host && a.route?.ip_version === b.route?.ip_version
-    && sameEgress(a.local_egress, b.local_egress);
-}
+import { connectionPathLabel, egressFallback, formatElapsed, interfaceLabel, pathDecisionLabel } from './servicePresentation';
 
 type Point = { at: number; rtt: number | null; sent: number | null; received: number | null };
-type LinkEvent = { sample: LinkSample; previous?: LinkSample; changed: boolean };
+type LinkEvent = { sample: LinkSample; previous?: LinkSample };
 
 function routeName(sample?: LinkSample) {
   if (!sample?.route) return '';
@@ -30,11 +19,13 @@ export function eventText({ sample, previous }: LinkEvent) {
   const { ended, decision_reason, error_code } = sample;
   const end = ended === 'idle' ? t('monitor.released') : ended && t(`monitor.${ended}`);
   // The end reason belongs to the previous path, even if its replacement is already selected.
-  const before = [from !== to && from, end].filter(Boolean).join(' · ');
+  const before = [sample.change === 'path' && from !== to && from, end].filter(Boolean).join(' · ');
   const transition = [before, to || (!end && t('monitor.noSelection'))].filter(Boolean).join(' → ');
-  const reason = decision_reason && decision_reason !== 'direct' && decision_reason !== 'relay' && t(`monitor.${decision_reason}`);
+  const reason = pathDecisionLabel(decision_reason);
   const error = controlRequestError(error_code) || (previous?.error_code && to && t('monitor.recovered'));
-  return [transition, reason, egressFallback(sample.local_egress), error].filter(Boolean).join(' · ');
+  const gap = sample.receive_gap_ms != null && t('monitor.receiveGap') + ' ' + formatElapsed(sample.receive_gap_ms);
+  const relay = sample.relay_duration_ms != null && t('monitor.relayDuration') + ' ' + formatElapsed(sample.relay_duration_ms);
+  return [transition, reason, egressFallback(sample.local_egress), error, gap, relay].filter(Boolean).join(' · ');
 }
 
 export function historyWindow(data: Pick<LinkHistory, 'now' | 'samples'>, minutes: number) {
@@ -47,7 +38,7 @@ export function historyWindow(data: Pick<LinkHistory, 'now' | 'samples'>, minute
   for (const [i, sample] of samples.entries()) {
     const previous = samples[i - 1] as LinkSample | undefined;
     const gap = !!previous && sample.at - previous.at > 10_000;
-    const changed = !!sample.ended || (!!previous && !gap && !sameRoute(sample, previous));
+    const changed = sample.change === 'path';
     const reset = previous?.route && sample.route && sample.sent_packets == null;
     if (previous && (gap || changed || reset)) {
       points.push({ at: (previous.at + sample.at) / 2, rtt: null, sent: null, received: null });
@@ -62,11 +53,8 @@ export function historyWindow(data: Pick<LinkHistory, 'now' | 'samples'>, minute
     const rate = continuous ? sample.rate : null;
     points.push({ at: sample.at, rtt: sample.route?.rtt_ms ?? null,
       sent: rate?.sent_bytes_per_second ?? null, received: rate?.received_bytes_per_second ?? null });
-    if (changed || gap || (previous ? (sample.error_code !== previous.error_code
-        || sample.decision_reason !== previous.decision_reason
-        || sample.local_egress?.fallback_reason !== previous.local_egress?.fallback_reason)
-      : sample.error_code || !sample.route || sample.decision_reason === 'fallback')) {
-      events.push({ sample, previous: gap ? undefined : previous, changed });
+    if (sample.change || gap || (!previous && (sample.error_code || !sample.route || sample.decision_reason === 'fallback'))) {
+      events.push({ sample, previous: gap ? undefined : previous });
     }
   }
   latencies.sort((a, b) => a - b);

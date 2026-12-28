@@ -12,7 +12,7 @@ import type { EntryActions } from '../components/useEntryActions';
 import { ApplicationEntry } from '../components/ApplicationEntry';
 import { ServiceTransportTuning } from '../components/ServiceControls';
 import { LinkPaths } from '../components/LinkPaths';
-import { ServicePanel } from '../components/ServicePanel';
+import { ServicePanel, ServiceSwitch } from '../components/ServicePanel';
 import { ServiceRow, ServiceSection } from '../components/ServiceRow';
 import { ErrorNotice, SectionHeader } from '../components/shared';
 import { entryAddress, entryClient, entryPresentation, formatEndpoint } from '../servicePresentation';
@@ -32,8 +32,9 @@ export function ReceivedServices({ items, selected, inspect, access, issues, ref
       const state = actionEntry && entryPresentation(actionEntry, node);
       return <div key={item.key}>
         <ServiceRow selected={selected?.key === item.key} summary={grouped ? { ...summary, status: '', issue: false } : summary} onClick={() => inspect(item)}>
-          {!item.entries.length ? item.missing.length > 0 && joinAction(item)
-            : !grouped && actionEntry && ((actionEntry.primary && state?.usable) || state?.action) ? actions(actionEntry, summary.name)
+          {item.disabled ? <Button variant="default" onClick={() => inspect(item)}>{t('common.details')}</Button>
+            : !item.entries.length ? item.missing.length > 0 && joinAction(item)
+            : !grouped && actionEntry && ((actionEntry.primary && state?.usable) || state?.action) ? actions(item, actionEntry)
               : <Button variant="default" onClick={() => inspect(item)}>{item.entries.length > 1 ? t('entry.view') : t('common.details')}</Button>}
         </ServiceRow>
         {selected !== item && <ErrorNotice error={errorFor(item)} />}
@@ -60,11 +61,12 @@ export function ReceivedDetails({ selected, access, onClose }: {
   </Anchor>;
 
   return <ServicePanel title={selected.summary.name} onClose={onClose} scope={scope}>
+    {entries.length > 0 && <ServiceSwitch entry={entries[0]} />}
     {remote?.expires_at != null && <Text size="sm" c="dimmed">{t('sharing.until', { time: formats.dateTime(remote.expires_at) })}</Text>}
-    {!selected.entries.length && !selected.missing.length && <Text c="dimmed" size="sm">{selected.summary.status}</Text>}
+    {!selected.adapterId && !entries.length && (selected.disabled || !selected.missing.length) && <Text c="dimmed" size="sm">{selected.summary.status}</Text>}
     {selected.adapterId ? <ApplicationEntry service={selected} title={local ? t('entry.local') : t('entry.on', { device: node?.name ?? t('entry.managed') })}
       issue={appState?.issue} ready={!!appState?.usable}
-      actions={selected.actionEntry ? actions(selected.actionEntry, selected.summary.name, true) : joinAction(selected)} />
+      actions={selected.actionEntry ? actions(selected, selected.actionEntry, 'service') : joinAction(selected)} />
     : !!selected.entries.length && <section className="panel-surface">
       <SectionHeader title={local ? t('entry.local') : t('entry.on', { device: node?.name ?? t('entry.managed') })} count={selected.entries.length > 1 ? selected.entries.length : undefined} />
       {selected.entries.map((entry) => {
@@ -78,11 +80,12 @@ export function ReceivedDetails({ selected, access, onClose }: {
               <Text size="xs" c="dimmed">{t('entry.smbPort')}</Text>}
             {state.issue && <Text size="xs" c={entry.enabled ? 'orange' : 'dimmed'}>{state.issue}</Text>}
           </Stack>
-          <Group gap="xs" wrap="nowrap" className="entry-actions">{actions(entry, entry.endpoint_name || selected.summary.name, true)}</Group>
+          <Group gap="xs" wrap="nowrap" className="entry-actions">{actions(selected, entry,
+            !selected.disabled && entries.length + selected.missing.length > 1 ? 'port' : 'service')}</Group>
         </Stack>;
       })}
     </section>}
-    {!selected.adapterId && selected.missing.length > 0 && <section>
+    {!selected.disabled && !selected.adapterId && selected.missing.length > 0 && <section>
       <SectionHeader title={t('entry.new')} action={selected.missing.length > 1 && !selected.entries.length && joinAction(selected)} />
       {selected.missing.map((endpoint) => <Group key={endpoint.id} className="endpoint-line" justify="space-between" wrap="nowrap">
         <div className="row-content">
@@ -93,7 +96,7 @@ export function ReceivedDetails({ selected, access, onClose }: {
       </Group>)}
     </section>}
     <ErrorNotice error={errorFor(selected)} />
-    {primary && node?.runtime === 'running' && <section>
+    {primary && !selected.disabled && node?.runtime === 'running' && <section>
       <SectionHeader title={t('service.connection')} />
       <LinkPaths peer={selected.peerId} service={{ id: selected.serviceId, name: selected.summary.name,
         direction: 'outgoing', mode, entry: primary, connection }}

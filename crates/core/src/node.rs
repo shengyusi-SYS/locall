@@ -62,9 +62,9 @@ pub(crate) struct NodeInner {
     commands: mpsc::Sender<Operation>,
     failed: Arc<AtomicBool>,
     key: iroh::SecretKey,
-    data_dir: PathBuf,
+    database_path: PathBuf,
     program_scan: tokio::sync::Mutex<()>,
-    pub(crate) runtime: RwLock<Option<crate::transport::TransportRuntime>>,
+    pub(crate) runtime: Arc<RwLock<Option<crate::transport::TransportRuntime>>>,
     pub(crate) runtime_state: watch::Receiver<RuntimeState>,
 }
 type Operation = Box<dyn for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, ()> + Send>;
@@ -87,7 +87,8 @@ impl Node {
                     )
                 })?;
         }
-        let pool = store::open(&config.data_dir.join("locall.sqlite3")).await?;
+        let database_path = store::database_path(&config.data_dir);
+        let pool = store::open(&database_path).await?;
         let recorded = store::metadata(&pool, "device_id").await?;
         let key =
             identity::load_or_create(&config.data_dir, config.secret_key, recorded.as_deref())?;
@@ -103,9 +104,9 @@ impl Node {
             commands,
             failed: failed.clone(),
             key,
-            data_dir: config.data_dir,
+            database_path,
             program_scan: tokio::sync::Mutex::new(()),
-            runtime: RwLock::new(None),
+            runtime: Arc::default(),
             runtime_state,
         });
         let worker = tokio::spawn(state.run(receiver, Arc::downgrade(&inner)));
@@ -149,7 +150,7 @@ impl Node {
         self.inner.key.public().to_string()
     }
     pub fn database_path(&self) -> PathBuf {
-        self.inner.data_dir.join("locall.sqlite3")
+        self.inner.database_path.clone()
     }
 }
 

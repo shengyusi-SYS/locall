@@ -2,12 +2,13 @@ import { useTranslation } from 'react-i18next';
 import { formats } from '../i18n';
 import { useEffect, useRef, useState } from 'react';
 import { Accordion, Alert, Button, FileButton, Group, Paper, SegmentedControl, Stack, Switch, Text, Textarea } from '@mantine/core';
-import { invitationLink, useInvitationInput, type ReceivedInvitation } from '../invitationInput';
+import { invitationKey, invitationLink, isShareInvitation } from '../invitations';
+import { useInvitationInput, type ReceivedInvitation } from '../invitationInput';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { IconPhoto, IconScan } from '@tabler/icons-react';
 import { api, ApiError, read } from '../api/client';
-import { nodeQuery, devicesQuery, pairingsQuery, startForwarding } from '../api/queries';
+import { confirmPairing, forwardingAction, nodeQuery, devicesQuery, pairingQuery, pairingsQuery, startForwarding } from '../api/queries';
 import type { components } from '../api/schema';
 import { capabilities, CapabilityError, isCapabilityCancellation } from '../capabilities';
 import { EmptyState, ErrorNotice, Identity, LoadingRows, PageHeader, shortId, useCommand } from '../components/shared';
@@ -29,7 +30,6 @@ function useExpired(expiresAt?: number) {
   return expiresAt !== undefined && expiresAt <= now;
 }
 
-const sharePrefix = 'locall://invite/share/';
 
 type MediaSource = 'camera' | 'image' | 'nfc';
 
@@ -52,8 +52,8 @@ function InvitationPanel({ incoming, onAccepted }: InvitationProps & { incoming?
   const handled = useRef(false);
   const node = useQuery(nodeQuery);
   const runtime = node.data?.runtime;
-  const stopped = runtime === 'stopped' || runtime === 'failed';
-  const ready = stopped || runtime === 'running';
+  const ready = forwardingAction(runtime);
+  const stopped = ready === 'start';
   const create = useMutation({ mutationFn: async (body: components['schemas']['InvitationRequest']) => {
     await startForwarding(client);
     return read(api.POST('/api/v1/invitations', { body }));
@@ -69,7 +69,7 @@ function InvitationPanel({ incoming, onAccepted }: InvitationProps & { incoming?
   const begin = useMutation({
     mutationFn: async (body: components['schemas']['PairingRequest']) => {
       await startForwarding(client);
-      if (body.invitation?.startsWith(sharePrefix)) {
+      if (body.invitation && isShareInvitation(body.invitation)) {
         const invitation = body.invitation;
         const offer = await read(api.POST('/api/v1/share-links/preview', { body: { invitation } }));
         return { invitation, offer };
@@ -84,7 +84,7 @@ function InvitationPanel({ incoming, onAccepted }: InvitationProps & { incoming?
   });
   const input = text.trim();
   const byAddress = input.length > 0 && !input.includes('://');
-  const link = invitationLink(input) ?? input;
+  const link = invitationKey(input);
   const acceptRead = (value?: string | null) => {
     if (!value) return;
     setText(value);
@@ -166,7 +166,7 @@ function InvitationPanel({ incoming, onAccepted }: InvitationProps & { incoming?
         </Alert>}
         {input && <Button onClick={() => begin.mutate(byAddress ? { address: input } : { invitation: link })}
           loading={begin.isPending} disabled={!ready || readMedia.isPending || cameraOpen}>
-          {stopped ? t('pair.startContinue') : byAddress ? t('pair.byAddress') : link.startsWith(sharePrefix) ? t('sharing.preview') : t('pair.verify')}
+          {stopped ? t('pair.startContinue') : byAddress ? t('pair.byAddress') : isShareInvitation(link) ? t('sharing.preview') : t('pair.verify')}
         </Button>}
         {!input && node.data && <NearbyPairing id={node.data.device_id} running={runtime === 'running'}
           disabled={!ready || receiving} pending={begin.isPending ? begin.variables?.nearby_peer_id : undefined}
@@ -201,23 +201,16 @@ export function PairingSessionPage() {
   const { id = '' } = useParams();
   const client = useQueryClient();
   const navigate = useNavigate();
-  const pairing = useQuery({ queryKey: ['pairing', id], queryFn: () => read(api.GET('/api/v1/pairings/{pairing_id}', { params: { path: { pairing_id: id } } })), refetchInterval: (query) => {
-    const current = query.state.data;
-    return current && ['cancelled', 'expired', 'completed'].includes(current.state) ? false : 2000;
-  } });
+  const pairing = useQuery(pairingQuery(id));
   const node = useQuery(nodeQuery);
   const devices = useQuery(devicesQuery);
   const [granting, setGranting] = useState(false);
   const current = pairing.data;
   const expired = useExpired(current?.expires_at);
-  const stopped = Boolean(node.data && node.data.runtime !== 'running');
-  const confirmation = useCommand(async () => {
-    await startForwarding(client);
-    const result = await read(api.POST('/api/v1/pairings/{pairing_id}/confirm', { params: { path: { pairing_id: id } } }));
-    client.setQueryData(['pairing', id], result);
-  });
+  const ready = forwardingAction(node.data?.runtime);
+  const confirmation = useCommand(() => confirmPairing(client, id));
   const cancel = useCommand(() => read(api.DELETE('/api/v1/pairings/{pairing_id}', { params: { path: { pairing_id: id } } })));
-  const task = current && pairingTask(current);
+  const task = current && pairingTask(current, expired);
   const completed = task?.completed;
   useEffect(() => {
     if (completed) void client.invalidateQueries({ queryKey: ['devices'] });
@@ -227,8 +220,8 @@ export function PairingSessionPage() {
   if (!current || !task) return <Stack><ErrorNotice error={pairing.error} />
     <Button component={Link} to="/pair" replace variant="light">{t('status.reconnect')}</Button>
   </Stack>;
-  if (current.state === 'expired' || current.state === 'cancelled' || (!completed && !current.local_committed && expired)) {
-    return <EmptyState title={current.state === 'cancelled' ? t('pair.cancelled') : t('pair.sessionExpired')}
+  if (task.closed) {
+    return <EmptyState title={task.status}
       action={<Button component={Link} to="/pair" replace variant="light">{t('pair.restart')}</Button>} />;
   }
   const title = completed ? task.status : t('pair.verifyDevice');
@@ -254,8 +247,8 @@ export function PairingSessionPage() {
         <Group className="pairing-actions">
           <Button variant="default" color="gray" disabled={confirmation.isPending || current.local_committed}
             loading={cancel.isPending} onClick={() => cancel.mutate(undefined)}>{t('pair.mismatch')}</Button>
-          <Button disabled={current.local_confirmed || cancel.isPending} loading={confirmation.isPending} onClick={() => confirmation.mutate(undefined)}>
-            {current.local_confirmed ? t('pair.confirmed') : stopped ? t('pair.startConfirm') : t('pair.confirm')}
+          <Button disabled={task.waiting || cancel.isPending || !ready} loading={confirmation.isPending} onClick={() => confirmation.mutate(undefined)}>
+            {task.waiting ? t('pair.confirmed') : ready === 'start' ? t('pair.startConfirm') : t('pair.confirm')}
           </Button>
         </Group>
         <Accordion><Accordion.Item value="identity">

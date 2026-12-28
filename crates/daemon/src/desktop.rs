@@ -377,6 +377,7 @@ impl Tray {
             RuntimeState::Stopped => (tr!("tray.resume"), tr!("tray.paused"), true),
             RuntimeState::Starting => (tr!("tray.starting"), tr!("tray.start"), false),
             RuntimeState::Running => (tr!("tray.pause"), tr!("tray.running"), true),
+            RuntimeState::Waiting => (tr!("tray.pause"), tr!("status.waiting"), true),
             RuntimeState::Stopping => (tr!("tray.stopping"), tr!("tray.stop"), false),
             RuntimeState::Failed => (tr!("tray.retry"), tr!("tray.error"), true),
         };
@@ -413,7 +414,7 @@ impl Tray {
             "open" => open_url(runtime, self.controls.url.clone()),
             "forwarding" => {
                 let enabled = match self.state {
-                    RuntimeState::Running => false,
+                    RuntimeState::Running | RuntimeState::Waiting => false,
                     RuntimeState::Stopped | RuntimeState::Failed => true,
                     RuntimeState::Starting | RuntimeState::Stopping => return,
                 };
@@ -475,7 +476,7 @@ fn tray_reserves_one_slot_per_device_and_service() {
 
     let state = from_value(json!({
         "device_id": "local", "name": "Local", "runtime": "running", "active_flows": 0,
-        "program_rules": true, "network_pending": [], "service_connections": []
+        "version": env!("CARGO_PKG_VERSION"), "program_rules": true, "network_pending": [], "service_connections": []
     }))
     .unwrap();
     let entry = |peer: &str, service: &str, port: u16, web: bool| {

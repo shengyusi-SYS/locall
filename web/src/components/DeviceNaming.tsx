@@ -3,8 +3,8 @@ import { useEffect, useState } from 'react';
 import { Button, Group, Stack, Text, TextInput } from '@mantine/core';
 import { useLocalizedForm } from '../useLocalizedForm';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { api, read } from '../api/client';
-import type { Device, Entry, NodeView } from '../api/types';
+import { saveDevice, saveSettings } from '../api/queries';
+import type { Device } from '../api/types';
 import { deviceNameError } from '../deviceNames';
 import { ErrorNotice, FormActions, FormModal } from './shared';
 
@@ -20,12 +20,8 @@ export function DeviceNameForm({ name, onClose, dialog = false }: { name: string
     form.resetDirty({ name });
   }, [name, isDirty]);
   const mutation = useMutation({
-    mutationFn: (value: string) => read(api.PATCH('/api/v1/settings', { body: { node_name: value } })),
-    async onSuccess(result) {
-      await Promise.all([client.cancelQueries({ queryKey: ['settings'] }), client.cancelQueries({ queryKey: ['node'] })]);
-      const updated = result.node_name;
-      client.setQueryData(['settings'], result);
-      client.setQueryData<NodeView>(['node'], (node) => node && ({ ...node, name: updated }));
+    mutationFn: (value: string) => saveSettings(client, { node_name: value }),
+    onSuccess({ node_name: updated }) {
       form.setValues({ name: updated });
       form.resetDirty({ name: updated });
       setSaved(true);
@@ -55,13 +51,8 @@ export function DeviceAliasDialog({ device, onClose }: { device: Device; onClose
   const client = useQueryClient();
   const form = useLocalizedForm({ initialValues: { alias: device.alias ?? '' }, validate: { alias: (value) => deviceNameError(value, true) } });
   const mutation = useMutation({
-    mutationFn: (alias: string) => read(api.PATCH('/api/v1/devices/{peer_id}', { params: { path: { peer_id: device.peer_id } }, body: { alias } })),
-    async onSuccess(updated) {
-      await Promise.all([client.cancelQueries({ queryKey: ['devices'] }), client.cancelQueries({ queryKey: ['entries'] })]);
-      client.setQueryData<Device[]>(['devices'], (devices) => devices?.map((item) => item.peer_id === updated.peer_id ? updated : item));
-      client.setQueryData<Entry[]>(['entries'], (entries) => entries?.map((entry) => entry.peer_id === updated.peer_id ? { ...entry, peer_name: updated.name } : entry));
-      onClose();
-    },
+    mutationFn: (alias: string) => saveDevice(client, device.peer_id, { alias }),
+    onSuccess: onClose,
     retry: false,
   });
   const unchanged = form.values.alias.trim() === (device.alias ?? '');

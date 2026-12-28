@@ -44,7 +44,14 @@ whoami.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 listeners = "0.6.1"
+routex = "0.6"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+moka = { version = "0.12", features = ["future"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 mdns-sd = "0.20.3"
@@ -55,8 +62,14 @@ async-dnssd = "0.5.1"
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 rquickjs = { version = "0.15", features = ["bindgen"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+linux-raw-sys = { version = "0.12", features = ["net"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [dev-dependencies]
 tempfile.workspace = true

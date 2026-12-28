@@ -2,12 +2,13 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result};
 use locall_core::{
-    DiscoveryCheck, FixedAddressState, LanDiscoveryStatus, LinkCheck, LinkReport, PathAction,
-    ProxyCheck, RelayHealth, RelayProbe, ServiceDirection, StationKind, StationResult,
+    DiscoveryCheck, FixedAddressState, LanDiscoveryStatus, LinkCheck, LinkDiagnosis, LinkReport,
+    PathAction, ProxyCheck, RelayHealth, RelayProbe, ServiceDirection, StationKind, StationResult,
     StationStatus,
 };
 use reqwest::Method;
-use serde_json::json;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use super::{Control, device_id, show, table::table};
 
@@ -120,17 +121,20 @@ impl Links {
             }
             return Ok(());
         }
-        let value = if self.paths {
-            control.get(&["links", "paths"]).await?
+        if self.paths {
+            let value = control.get(&["links", "paths"]).await?;
+            display(value, json_output, paths::services)
         } else if let Some(host) = &self.probe_relay {
-            control
+            let value = control
                 .send(Method::POST, &["links", "relays", host, "probe"], &())
-                .await?
+                .await?;
+            display(value, json_output, relay_probe)
         } else if let Some(device) = &self.check {
             let id = device_id(control, device).await?;
-            control
+            let value = control
                 .send(Method::POST, &["links", "check", &id], &())
-                .await?
+                .await?;
+            display(value, json_output, check)
         } else if let Some(device) = &self.history {
             let id = device_id(control, device).await?;
             let mut query = vec![("peer_id", id.as_str())];
@@ -140,43 +144,44 @@ impl Links {
                     ("direction", direction.as_str()),
                 ]);
             }
-            control.query(&["links", "history"], &query).await?
+            let value = control.query(&["links", "history"], &query).await?;
+            display(value, json_output, history::render)
         } else if self.reprobe {
             control
                 .send(Method::POST, &["links", "reprobe"], &())
                 .await?;
-            return show(
+            show(
                 json!({ "requested": true }),
                 json_output,
                 &[],
                 tr!("monitor.probeRequested"),
-            );
+            )
         } else {
-            control.get(&["links"]).await?
-        };
-        if json_output {
-            return show(value, true, &[], "");
+            display(control.get(&["links"]).await?, json_output, report)
         }
-        let text = if self.paths {
-            paths::services(serde_json::from_value(value)?)
-        } else if self.probe_relay.is_some() {
-            let relay: RelayProbe = serde_json::from_value(value)?;
-            let status = outcome(relay.status, None);
-            let rtt = relay
-                .rtt_ms
-                .map(|ms| format!(" · {ms:.1} ms"))
-                .unwrap_or_default();
-            format!("{}  {status}{rtt}", relay.host)
-        } else if self.check.is_some() {
-            check(serde_json::from_value(value)?)
-        } else if self.history.is_some() {
-            history::render(serde_json::from_value(value)?)
-        } else {
-            report(serde_json::from_value(value)?)
-        };
-        writeln!(io::stdout(), "{text}")?;
-        Ok(())
     }
+}
+
+fn display<T: DeserializeOwned>(
+    value: Value,
+    json_output: bool,
+    render: impl FnOnce(T) -> String,
+) -> Result<()> {
+    if json_output {
+        return show(value, true, &[], "");
+    }
+    let text = render(serde_json::from_value(value)?);
+    writeln!(io::stdout(), "{text}")?;
+    Ok(())
+}
+
+fn relay_probe(relay: RelayProbe) -> String {
+    let status = outcome(relay.status, None);
+    let rtt = relay
+        .rtt_ms
+        .map(|ms| format!(" · {ms:.1} ms"))
+        .unwrap_or_default();
+    format!("{}  {status}{rtt}", relay.host)
 }
 
 fn kind(value: StationKind) -> &'static str {
@@ -386,11 +391,28 @@ fn discovery(label: &str, d: &DiscoveryCheck) -> String {
 }
 
 fn check(check: LinkCheck) -> String {
+    use LinkDiagnosis::*;
+    let mut lines = Vec::new();
+    let advice = match check.diagnosis {
+        Responded | DirectoryError => None,
+        FixedMismatch => Some(tr!("monitor.check_fixed_mismatch")),
+        FixedUnreachable => Some(tr!("monitor.check_fixed_unreachable")),
+        PeerUnreachable => Some(tr!("monitor.check_peer_unreachable")),
+        NoDiscovery => Some(tr!("monitor.check_no_discovery")),
+        LanMissing => Some(tr!("monitor.check_lan_missing")),
+        ProxyUnreachable => Some(tr!("monitor.check_proxy_unreachable")),
+        RelayUnavailable => Some(tr!("monitor.check_relay_unavailable")),
+        RecordMissing => Some(tr!("monitor.check_record_missing")),
+        LookupFailed => Some(tr!("monitor.check_lookup_failed")),
+    };
+    if let Some(advice) = advice {
+        lines.push(advice.to_owned());
+    }
     let response = match &check.directory_error {
         Some(e) => format!("{} · {}", crate::language::message(&e.message), e.code),
         None => tr!("monitor.responded").into(),
     };
-    let mut lines = vec![
+    lines.extend([
         format!(
             "{}  {response} · {:.1} ms",
             tr!("monitor.directory"),
@@ -398,7 +420,7 @@ fn check(check: LinkCheck) -> String {
         ),
         discovery(tr!("monitor.localRecord"), &check.local),
         discovery(tr!("monitor.remoteRecord"), &check.remote),
-    ];
+    ]);
     for (label, values) in [
         (tr!("network.lan"), check.lan_addresses),
         (tr!("network.history"), check.history_addresses),

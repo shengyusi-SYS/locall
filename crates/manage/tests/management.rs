@@ -69,6 +69,21 @@ async fn persistent_sessions_and_password_recovery_preserve_node_identity() {
     assert_eq!(setup, json!({"initialized": false}));
 
     let setup_token = management.setup_token().await.unwrap();
+    let before = node.settings().await.unwrap();
+    let invalid = request(
+        &app,
+        "POST",
+        "/setup",
+        None,
+        Some(json!({
+            "setup_token": setup_token, "node_name": "unsaved", "password": "密码短"
+        })),
+    )
+    .await;
+    assert_eq!(json_body(invalid).await["code"], "INVALID_ARGUMENT");
+    assert_eq!(node.settings().await.unwrap(), before);
+    assert_eq!(management.setup_token().await.as_ref(), Some(&setup_token));
+
     let response = request(&app, "POST", "/setup", None, Some(json!({"setup_token": setup_token, "node_name": "test node", "password": "initial-password-1"}))).await;
     assert_eq!(response.status(), StatusCode::OK);
     let first_session = cookie(&response);
@@ -550,6 +565,24 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     assert_eq!(settings["management_listen"], "127.0.0.1:13131");
     assert_eq!(settings["management_pending"], false);
     let saved = node.settings().await.unwrap();
+    let hosting =
+        json_body(request(&app, "GET", "/hosting", Some(&local_session), None).await).await;
+    assert_eq!(hosting["supported"], false);
+    assert_eq!(hosting["enabled"], saved.start_on_boot);
+    let denied = json_body(
+        request(
+            &app,
+            "PATCH",
+            "/hosting",
+            Some(&local_session),
+            Some(json!({"enabled": true})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(denied["code"], "HOST_UNAVAILABLE");
+    assert_eq!(denied["message"], hosting["reason"]);
+    assert_eq!(node.settings().await.unwrap(), saved);
     // Bad fields take precedence over the unavailable host, and neither error saves a partial patch.
     for (name, code) in [("   ", "INVALID_ARGUMENT"), ("changed", "HOST_UNAVAILABLE")] {
         let response = request(
@@ -628,6 +661,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     node.set_remote_services(
         "cached-peer",
         vec![locall_core::RemoteService {
+            enabled: true,
             adapter: None,
             expires_at: None,
             link_mode: locall_core::LinkMode::Udp,
@@ -694,6 +728,32 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     assert_eq!(
         entries[0]["web_url"],
         "http://127.0.0.1:18080/admin?q=value#view"
+    );
+
+    // Password login on the same browser session must drop local-only actions.
+    let login = request(
+        &app,
+        "POST",
+        "/session",
+        Some(&local_session),
+        Some(json!({"password": "remote-password-1"})),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let session = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|_| cookie(&login))
+        .unwrap_or(local_session);
+    assert_eq!(
+        json_body(request(&app, "GET", "/session", Some(&session), None).await).await["local"],
+        false
+    );
+    assert_eq!(
+        request(&app, "POST", "/host/stop", Some(&session), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
     );
 
     let restarted = Management::new(node, ManageConfig::default())

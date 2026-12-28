@@ -8,7 +8,7 @@ import {
   IconDeviceDesktopPlus, IconInfoCircle, IconPlus,
   IconRefresh, IconSearch, IconX,
 } from '@tabler/icons-react';
-import { ApiError, errorText } from '../api/client';
+import { businessErrorText } from '../api/client';
 import { devicesQuery, entriesQuery, nodeQuery, pairingsQuery, servicesQuery, useRemoteDirectory } from '../api/queries';
 import { DevicePicker, DeviceRail } from '../components/DevicePicker';
 import { ServiceForm, ServiceShareDialog } from '../components/ServiceControls';
@@ -71,7 +71,7 @@ export function WorkspacePage({ position, controls }: { position: Position; cont
     if (location.state?.fromList) navigate(-1);
     else setParams(scope(), { replace: true });
   };
-  const access = useEntryActions(catalog, (received) => open({ received }));
+  const access = useEntryActions((received) => open({ received }));
   const picker = {
     options, current, running,
     onSelect: (id?: string) => {
@@ -170,7 +170,7 @@ export function WorkspacePage({ position, controls }: { position: Position; cont
         {affected.map(({ value, label, connection }) => <Group key={value} className="device-issue" wrap="nowrap">
           <Text className="row-content" size="sm" c="orange">{label} · {connection?.state === 'degraded'
             ? controlRequestError(connection.last_error?.code)
-            : connection?.last_error ? errorText(new ApiError(0, connection.last_error)) : t('status.reconnecting')}</Text>
+            : connection?.last_error ? businessErrorText(connection.last_error) : t('status.reconnecting')}</Text>
           <Button variant="subtle" loading={refresh.isPending && refresh.variables === value} onClick={() => refresh.mutate(value)}>{t('common.retry')}</Button>
         </Group>)}
         {loading && empty ? <LoadingRows /> : searching && empty ? <Text className="empty-results" c="dimmed">{t('workspace.noMatches')}</Text> : <>
@@ -179,7 +179,7 @@ export function WorkspacePage({ position, controls }: { position: Position; cont
             refresh={running && !!peers.length && !issues.size && <Tooltip label={peer ? t('workspace.refreshDevice') : t('workspace.refreshAll')}>
               <ActionIcon aria-label={t('workspace.refresh')} variant="subtle" color="gray" loading={refresh.isPending} onClick={() => refresh.mutate(peer)}><IconRefresh size={16} /></ActionIcon>
             </Tooltip>}
-            empty={!peers.length ? t('workspace.pairHint') : peer && current?.connection?.directory_ready ? t('workspace.noShares') : !running ? t('workspace.startHint') : remote.isFetching && !remote.data ? t('workspace.syncing') : peer ? t('workspace.empty') : t('workspace.syncHint')} />}
+            empty={!peers.length ? t('workspace.pairHint') : peer && current?.connection?.directory_ready ? t('workspace.noShares') : node?.runtime === 'waiting' ? t('status.waiting') : !running ? t('workspace.startHint') : remote.isFetching && !remote.data ? t('workspace.syncing') : peer ? t('workspace.empty') : t('workspace.syncHint')} />}
           {provided.length > 0 && <ProvidedServices items={provided} selected={service?.id}
             title={peer ? t('service.shareWithPeer') : local ? t('service.local') : t('service.from', { device: node?.name ?? t('node.managed') })} onView={(id) => open({ service: id })} />}
         </>}

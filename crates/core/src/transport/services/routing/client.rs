@@ -40,17 +40,13 @@ impl Session {
         if matches!(request, ClientPath::UdpNew) {
             return None;
         }
-        let exclude = exclude.map(|id| id.to_string());
-        self.routes()
-            .open_paths
+        self.selectable_paths()
             .into_iter()
             .filter(|p| {
-                p.selectable
-                    && exclude.as_ref() != Some(&p.id)
-                    && request.matches(p.route.path, p.route.ip_version)
+                exclude != Some(p.id) && request.matches(p.target.path, p.target.ip_version)
             })
             .max_by_key(|p| p.selected)
-            .map(|p| p.id)
+            .map(|p| p.id.to_string())
     }
 }
 

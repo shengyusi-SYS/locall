@@ -1,42 +1,24 @@
 import { beforeAll, expect, test } from 'bun:test';
-import type { Entry, LinkCheck, LinkHistory, LinkReport, LinkSample, ServiceConnection } from '../src/api/types';
+import type { Entry, LinkHistory, LinkSample, ServiceConnection } from '../src/api/types';
 import { setLanguage } from '../src/i18n';
 import { eventText, historyWindow } from '../src/linkHistory';
-import { canMeasure, diagnosis, discoveryState, monitorUrl, pathChoices, preferredService, preferLinkEntry, serviceLinks, tcpDetails, workspaceMonitorUrl } from '../src/linkMonitor';
+import { canMeasure, discoveryState, monitorUrl, pathChoices, preferredService, preferLinkEntry, serviceLinks, tcpTimings, workspaceMonitorUrl } from '../src/linkMonitor';
 import { serviceConnectionLabel } from '../src/servicePresentation';
 
 beforeAll(() => setLanguage('zh-CN'));
 
-const relay = { host: 'relay.example.org', health: 'connected' as const };
-const report: LinkReport = {
-  lan: { status: 'active' }, udp_listen_addresses: [], tcp_listen_addresses: [],
-  now: 123, stations: [], started_at: 1, relays: [relay], relay_changes: [], discovery_hosts: ['discovery.example.org'], infrastructure_mode: 'hybrid',
-  mapped_v4: true, mapped_v6: false, probes_enabled: true,
-};
 const found = {
-  sources: [], enabled: true, failures: 0, missing: 0, records: 1, has_direct_hints: false, timed_out: false, relay_hosts: [relay.host],
+  sources: [], enabled: true, failures: 0, missing: 0, records: 1, has_direct_hints: false, timed_out: false, relay_hosts: ['relay.example.org'],
 };
 const missing = { ...found, records: 0, missing: 1, relay_hosts: [] };
-const check: LinkCheck = { at: 123, directory_ms: 10_010, local: found, remote: missing, proxy: 'disabled',
-  fixed_addresses: [], lan_addresses: [], history_addresses: [],
-  directory_error: { code: 'CONNECT_TIMEOUT', message: 'Device connection timed out' } };
 
-test('discovery distinguishes missing, unusable, disabled and partial results from directory availability', () => {
+test('remote discovery keeps partial records and missing results distinct', () => {
   expect(discoveryState(missing)).toBe('missing');
   expect(discoveryState({ ...missing, enabled: false })).toBe('disabled');
   expect(discoveryState({ ...missing, records: 1 })).toBe('empty');
   expect(discoveryState({ ...found, timed_out: true, failures: 1 })).toBe('found');
   expect(discoveryState({ ...missing, timed_out: true })).toBe('timedOut');
   expect(discoveryState({ ...missing, has_direct_hints: true })).toBe('found');
-  expect(diagnosis(check, report)).toBe('remoteMissing');
-  expect(diagnosis({ ...check, proxy: 'refused' }, report)).toBe('proxyProblem');
-  expect(diagnosis(check, { ...report, relays: [{ ...relay, health: 'denied' }] })).toBe('homeProblem');
-  expect(diagnosis({ ...check, remote: found }, report)).toBe('dialProblem');
-  expect(diagnosis({ ...check, directory_error: null }, report)).toBe('directoryPartial');
-  expect(diagnosis({ ...check, remote: found, directory_error: null }, report)).toBe('directoryOk');
-  expect(diagnosis({ ...check, directory_error: null, fixed_addresses: [
-    { address: 'nas.example.org', resolved: [], state: 'identity_mismatch' },
-  ] }, report)).toBe('fixedMismatch');
 });
 
 function observed(at: number, rtt_ms: number, sent_packets = 100, lost_packets = 1): LinkSample {
@@ -48,34 +30,46 @@ test('a carrier or an open path is distinct from the path selected under the ser
   const history = { now: 1, samples: [], tcp_carrier: 'ready' as const, open_paths: [
     { id: '0', selectable: false, selected: false, sent_packets: 1, lost_packets: 0, route: { path: 'direct' as const, rtt_ms: 4 } },
   ] };
-  expect(pathChoices(history, service).map((c) => c.state)).toEqual(['excluded', 'notOpen', 'excluded']);
-  expect(pathChoices(history, { ...service, mode: 'relay' }).map((c) => c.state)).toEqual(['excluded', 'excluded', 'notOpen']);
-  expect(pathChoices(history).map((c) => c.state)).toEqual(['available', 'servicesOnly', 'notOpen']);
+  const tcp = pathChoices(history, service);
+  expect(tcp.choices.map((c) => c.state)).toEqual(['excluded', 'notOpen', 'excluded']);
+  expect(tcp.carrier).toBe('ready');
+  const relay = pathChoices(history, { ...service, mode: 'relay' });
+  expect(relay.choices.map((c) => c.state)).toEqual(['excluded', 'excluded', 'notOpen']);
+  expect(relay.carrier).toBeUndefined();
+  const control = pathChoices(history);
+  expect(control.choices.map((c) => c.state)).toEqual(['available', 'servicesOnly', 'notOpen']);
+  expect(control.primary).toBeUndefined();
+
   history.open_paths[0].selected = true;
-  expect(pathChoices(history, { ...service, mode: 'auto' })[0].state).toBe('selected');
+  history.open_paths[0].selectable = true;
+  const routing: NonNullable<LinkHistory['routing']> = { session: 's', mode: 'auto', parallel: 1, ports: [], fallback: false,
+    preference: { strategy: 'latency' }, decision_reason: 'trial' };
+  const trial = pathChoices({ ...history, routing }, service);
+  expect(trial.carrier).toBe('only');
+  const member = { ...history.open_paths[0], selectable: false, route: { path: 'tcp' as const, rtt_ms: 4 } };
+  const remaining = pathChoices({ ...history, routing, open_paths: [member] }, service);
+  expect(remaining.carrier).toBe('ready');
+  expect(remaining.current?.selectable).toBe(false);
+  expect(trial.choices[0].state).toBe('selected');
+  expect(trial.primary).toEqual({ action: 'select', path_id: '0' });
+  const udp = pathChoices({ ...history, routing: { ...routing, mode: 'udp',
+    preference: { ...routing.preference, temporary: '0' } } }, service);
+  expect(udp.choices.filter(({ kind }) => udp.allows(kind)).map(({ kind }) => kind)).toEqual(['direct']);
+  expect(udp.primary).toEqual({ action: 'auto' });
 });
 
-test('TCP timing keeps measured phases and only marks the other family unused once the carrier is ready', () => {
-  const attempt: NonNullable<LinkHistory['tcp_attempt']> = {
-    at: 1, source: 'negotiated', stage: 'connected', ip_version: 6,
-    timings: { exchange_ms: 12, sync_ms: 0, connect_ms: 31, validate_ms: null },
-    families: [{ ip_version: 4, stage: 'dial', elapsed_ms: 29 }, { ip_version: 6, stage: 'connected', elapsed_ms: 31 }],
-  };
-  const race = tcpDetails(attempt, 'connecting');
-  expect(race.timings.map(({ label }) => label)).toEqual(['tcpExchange', 'tcpSync', 'tcpConnect']);
-  expect(race.families[0].superseded).toBe(false);
-  attempt.stage = 'validated';
-  expect(tcpDetails(attempt, 'ready').families.map((f) => f.superseded)).toEqual([true, false]);
-  attempt.families[0].error = { code: 'TCP_DIAL_FAILED', message: 'TCP dial failed' };
-  expect(tcpDetails(attempt, 'ready').families[0].superseded).toBe(false);
+test('TCP timing keeps measured phases including a zero sync time', () => {
+  const timings = tcpTimings({ exchange_ms: 12, sync_ms: 0, connect_ms: 31, handshake_ms: 21, validate_ms: null });
+  expect(timings.map(({ label }) => label)).toEqual(['tcpExchange', 'tcpSync', 'tcpConnect', 'tcpHandshake']);
+  expect(timings[1].ms).toBe(0);
 });
 
 test('packet loss uses weighted contiguous deltas, excluding time outside the selected range and path changes', () => {
   const history = historyWindow({ now: 90_000, samples: [
     observed(29_000, 999), observed(30_000, 10, 100, 10), observed(35_000, 20, 10, 1), observed(40_000, 30, 990, 9),
-    { ...observed(45_000, 40), route: { path: 'relay', relay_host: 'a', rtt_ms: 40 } },
-    { ...observed(50_000, 50), route: { path: 'relay', relay_host: 'b', rtt_ms: 50 } },
-    observed(85_000, 60), { at: 90_000, ended: 'idle' },
+    { ...observed(45_000, 40), change: 'path', route: { path: 'relay', relay_host: 'a', rtt_ms: 40 } },
+    { ...observed(50_000, 50), change: 'path', route: { path: 'relay', relay_host: 'b', rtt_ms: 50 } },
+    observed(85_000, 60), { at: 90_000, change: 'path', ended: 'idle' },
   ] }, 1);
   expect(history.median).toBe(35);
   expect(history.p95).toBe(60);
@@ -87,18 +81,26 @@ test('packet loss uses weighted contiguous deltas, excluding time outside the se
   expect(history.events[2].previous?.route?.relay_host).toBe('a');
 });
 
+test('history distinguishes real-time traffic from both rollback reasons', () => {
+  const label = (decision_reason: LinkSample['decision_reason']) =>
+    eventText({ sample: { ...observed(2000, 20), decision_reason } });
+  expect(label('realtime')).toContain('实时通道接入，已停止比较');
+  expect(label('inconclusive')).toContain('未能完成比较');
+  expect(label('restored')).toContain('提速不明显');
+});
+
 test('control timeout, same-kind path replacement, fallback and connection loss stay distinct', () => {
   const history = historyWindow({ now: 30_000, samples: [
     { ...observed(0, 28), path_id: '0' },
-    { ...observed(5_000, 30), path_id: '0', error_code: 'CONNECT_TIMEOUT' },
-    { ...observed(10_000, 28), path_id: '1' },
-    { at: 15_000, path_id: '2', route: { path: 'relay', rtt_ms: 500 }, ended: 'path_timeout', decision_reason: 'fallback' },
-    { at: 20_000 }, { at: 25_000, ended: 'peer_closed' },
+    { ...observed(5_000, 30), path_id: '0', change: 'status', error_code: 'CONNECT_TIMEOUT' },
+    { ...observed(10_000, 28), path_id: '1', change: 'path' },
+    { at: 15_000, change: 'path', path_id: '2', route: { path: 'relay', rtt_ms: 500 }, ended: 'path_timeout', decision_reason: 'fallback', receive_gap_ms: 4200 },
+    { at: 20_000, change: 'path', relay_duration_ms: 5000 }, { at: 25_000, change: 'path', ended: 'peer_closed' },
   ] }, 1);
   expect(history.sent).toBe(100);
   expect(history.events.map(eventText)).toEqual([
-    '对端关闭连接', '经中继 #2 → 暂未选路',
-    'UDP 直连 #1 · 路径超时 → 经中继 #2 · 临时回退',
+    '对端关闭连接', '经中继 #2 → 暂未选路 · 中继时长 5 s',
+    'UDP 直连 #1 · 路径超时 → 经中继 #2 · 临时回退 · 接收间隔 4.2 s',
     'UDP 直连 #0 → UDP 直连 #1 · 已恢复', 'UDP 直连 #0 · 控制请求超时',
   ]);
 });
@@ -139,6 +141,8 @@ test('grouped entries use an enabled port, distinguish directions and do not mer
   const blocked: Entry = { ...entry, status: 'blocked', access: 'port_in_use' };
   const revoked: Entry = { ...entry, id: 'revoked', primary: true, access: 'revoked' };
   expect(canMeasure(blocked)).toBe(true);
+  expect(canMeasure({ ...entry, service_enabled: false, access: 'service_disabled' })).toBe(false);
+  expect(canMeasure({ ...entry, provider_enabled: false, access: 'provider_disabled' })).toBe(false);
   expect(canMeasure(revoked)).toBe(false);
   expect([revoked, blocked].reduce(preferLinkEntry)).toBe(blocked);
   expect(serviceLinks('mac', [blocked, revoked], [], [])[0].entry).toBe(blocked);

@@ -7,12 +7,9 @@ const barStyles: string[] = [];
 const scannerListeners = new Map<string, (event: any) => void>();
 let shareListener: ((event: { texts: string[] }) => void) | undefined;
 let response = { status: 200, data: { ok: true } as unknown, headers: { 'content-type': 'application/json' }, url: 'http://127.0.0.1:3210/api/v1/node' };
-let startCalls = 0;
-let stopCalls = 0;
 let resumeCalls = 0;
+let failAcknowledgement = false;
 let sharedInvitations: { id: string; text: string }[] = [];
-let hostingCalls = 0;
-let hostingUpdates: boolean[] = [];
 let openedUrls: string[] = [];
 let startError: unknown;
 let photoError: unknown;
@@ -43,22 +40,12 @@ mock.module('@capacitor/core', () => ({
     initialize: async () => ({ managementUrl: 'http://127.0.0.1:3210', state: 'stopped' }),
     resume: async () => {
       resumeCalls++;
-      return { managementUrl: 'http://127.0.0.1:3210', state: 'stopped', setupToken: 'trusted-local-token', sharedInvitations };
+      if (startError) throw startError;
+      return { managementUrl: 'http://127.0.0.1:3210', state: 'running', setupToken: 'trusted-local-token', sharedInvitations };
     },
     acknowledgeInvitations: async ({ ids }: { ids: string[] }) => {
+      if (failAcknowledgement) throw new Error('share storage unavailable');
       sharedInvitations = sharedInvitations.filter(({ id }) => !ids.includes(id));
-    },
-    start: async () => {
-      startCalls++;
-      if (startError) throw startError;
-      return { managementUrl: 'http://127.0.0.1:3210', state: 'running' };
-    },
-    stop: async () => { stopCalls++; return { state: 'stopped' }; },
-    status: async () => ({ managementUrl: 'http://127.0.0.1:3210', state: 'running' }),
-    getHosting: async () => { hostingCalls++; return { supported: true, enabled: false }; },
-    setHosting: async ({ enabled }: { enabled: boolean }) => {
-      hostingUpdates.push(enabled);
-      return { supported: true, enabled };
     },
   }),
 }));
@@ -128,8 +115,8 @@ beforeAll(async () => {
 beforeEach(() => {
   response = { status: 200, data: { ok: true }, headers: { 'content-type': 'application/json' }, url: 'http://127.0.0.1:3210/api/v1/node' };
   openedUrls = [];
-  startCalls = 0; startError = undefined; photoError = undefined; imageError = undefined;
-  stopCalls = 0; resumeCalls = 0; hostingCalls = 0; hostingUpdates = [];
+  startError = undefined; photoError = undefined; imageError = undefined;
+  resumeCalls = 0;
   scanStartError = undefined; scanStartWait = undefined; scannerListenerRemovalError = false;
   historyBackCalls = 0; minimizeCalls = 0;
   fakeWindow.history.state = { idx: 0 };
@@ -167,7 +154,7 @@ test('does not start native forwarding before the HTTP route authenticates', asy
   response.status = 401;
   const result = await host().fetch!('/api/v1/runtime/start', { method: 'POST' });
   expect(result.status).toBe(401);
-  expect(startCalls).toBe(0);
+  expect(resumeCalls).toBe(0);
 });
 
 test('keeps native lifecycle failure codes in an API response', async () => {
@@ -184,49 +171,64 @@ test('applies keep-running settings through native lifecycle only after HTTP aut
   response.status = 401;
   expect((await update(true)).status).toBe(401);
   expect((await update(false)).status).toBe(401);
-  expect([startCalls, stopCalls]).toEqual([0, 0]);
+  expect(resumeCalls).toBe(0);
   response.status = 200;
   await update(true);
   await update(false);
-  expect([startCalls, stopCalls]).toEqual([1, 1]);
+  expect(resumeCalls).toBe(1);
 });
 
-test('decorates authenticated hosting responses with the native platform capability', async () => {
-  response.status = 401;
-  await host().fetch!('/api/v1/hosting');
-  await host().fetch!('/api/v1/hosting', {
-    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
-  });
-  expect(hostingCalls).toBe(0);
-  expect(hostingUpdates).toEqual([]);
-  response.status = 200;
-  expect(await (await host().fetch!('/api/v1/hosting')).json()).toEqual({ supported: true, enabled: false });
+test('HTTP owns startup and stop, only start resumes the host and reports its active state', async () => {
+  response.data = { supported: true, enabled: true };
   expect(await (await host().fetch!('/api/v1/hosting', {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }),
-  })).json()).toEqual({ supported: true, enabled: true });
-  expect(hostingCalls).toBe(1);
-  expect(hostingUpdates).toEqual([true]);
+  })).json()).toEqual(response.data);
+  response.data = { runtime: 'stopped' };
+  await host().fetch!('/api/v1/runtime/stop', { method: 'POST' });
+  expect(resumeCalls).toBe(0);
+  const result = await host().fetch!('/api/v1/runtime/start', { method: 'POST' });
+  expect(await result.json()).toMatchObject({ runtime: 'running' });
+  expect(resumeCalls).toBe(1);
 });
 
 test('foreground recovery resumes saved intent and refreshes the local credential', async () => {
   appListeners.get('appStateChange')!({ isActive: true });
   await tick();
   expect(resumeCalls).toBe(1);
-  expect(startCalls).toBe(0);
   expect(host().setupToken).toBe('trusted-local-token');
 });
 
 test('iOS shares survive resume until accepted or dismissed, including duplicate deliveries', async () => {
   const first = 'locall://invite/share/first';
   const second = { id: 'b', text: 'locall://invite/v2/second' };
-  sharedInvitations = [{ id: 'a', text: first }, second, { id: 'c', text: first }];
+  const message = `接受邀请 ${first}`;
+  const delivered: string[] = [];
+  const remove = host().onInvitation!((text) => delivered.push(text));
+  sharedInvitations = [
+    { id: 'a', text: message }, second, { id: 'c', text: first },
+    { id: 'd', text: `locall://invite?invite=${encodeURIComponent(first)}` },
+  ];
   appListeners.get('appStateChange')!({ isActive: true });
   await tick();
-  expect((await host().getPendingInvitations!()).filter(text => text === first)).toEqual([first]);
-  expect(sharedInvitations).toHaveLength(3);
+  expect(delivered).toEqual([message, second.text]);
+  expect(sharedInvitations).toHaveLength(4);
+  failAcknowledgement = true;
   await host().acknowledgeInvitation!(first);
+  failAcknowledgement = false;
+  expect(await host().getPendingInvitations!()).not.toContain(message);
+  appListeners.get('appStateChange')!({ isActive: true });
+  await tick();
+  remove();
+  expect(delivered).toEqual([message, second.text]);
   expect(sharedInvitations).toEqual([second]);
   await host().acknowledgeInvitation!(second.text);
+
+  sharedInvitations = [{ id: 'new', text: first }];
+  appListeners.get('appStateChange')!({ isActive: true });
+  await tick();
+  expect(await host().getPendingInvitations!()).toContain(first);
+  await host().acknowledgeInvitation!(first);
+  expect(sharedInvitations).toEqual([]);
 });
 
 test('constructs no body for a HEAD response or a null-body status', async () => {
@@ -313,6 +315,9 @@ test('restores unconsumed invitations after a WebView reload without replaying t
   const pending = await host().getPendingInvitations!();
   expect(pending).toContain('reload-token');
   expect(pending).not.toContain('launch-token');
+  appListeners.get('appUrlOpen')!({ url: 'locall://invite?invitation=launch-token' });
+  expect(await host().getPendingInvitations!()).toContain('launch-token');
+  await host().acknowledgeInvitation!('launch-token');
 });
 
 

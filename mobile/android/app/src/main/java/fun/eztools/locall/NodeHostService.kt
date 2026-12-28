@@ -50,13 +50,13 @@ class NodeHostService : Service() {
             try {
                 val info = when (intent?.action) {
                     ACTION_STOP -> runtime.stop(applicationContext)
-                    else -> runtime.launch(applicationContext, networks, start = intent?.action == ACTION_START)
+                    else -> runtime.resume(applicationContext, networks)
                 }
                 result?.send(RESULT_OK, Bundle().apply { putString("info", runtime.json(info).toString()) })
-                if (startId == latestStartId && start && info.state in listOf("starting", "running", "failed")) {
+                if (startId == latestStartId && start && info.state in listOf("starting", "running", "waiting", "failed")) {
                     networks.discovery(info.lanDiscoveryActive)
                     showNotification(info.state)
-                    watchRuntime()
+                    watchRuntime(startId)
                 } else {
                     finishIfCurrent(startId)
                 }
@@ -94,6 +94,7 @@ class NodeHostService : Service() {
             .setContentTitle(getString(R.string.forwarding_title))
             .setContentText(getString(when (state) {
                 "running" -> R.string.forwarding_running
+                "waiting" -> R.string.forwarding_waiting
                 "failed" -> R.string.forwarding_retry
                 else -> R.string.forwarding_starting
             }))
@@ -105,22 +106,28 @@ class NodeHostService : Service() {
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
     }
 
-    private fun watchRuntime() {
+    private fun watchRuntime(startId: Int) {
         monitor?.cancel()
         monitor = runtime.scope.launch(Dispatchers.Main.immediate) {
             while (true) {
                 delay(1000)
                 val info = runCatching { runtime.status() }.getOrNull()
                 networks.discovery(info?.lanDiscoveryActive == true)
-                val state = info?.state
-                if (state in listOf("starting", "running", "failed") && state != notificationState) showNotification(state!!)
-                if (state !in listOf("starting", "running")) {
-                    if (state == "failed") delay(9000)
-                    val restored = runCatching { runtime.launch(applicationContext, networks, start = false) }.getOrNull()
-                    if (restored?.state == "stopped") {
-                        finishIfCurrent(latestStartId)
-                        break
+                when (val state = info?.state) {
+                    "starting", "running", "waiting" -> {
+                        if (state != notificationState) showNotification(state)
+                        continue
                     }
+                    "stopping" -> continue
+                    "failed" -> {
+                        if (state != notificationState) showNotification(state)
+                        delay(9000)
+                    }
+                }
+                val restored = runCatching { runtime.resume(applicationContext, networks) }.getOrNull()
+                if (restored?.state == "stopped") {
+                    finishIfCurrent(startId)
+                    break
                 }
             }
         }
@@ -143,7 +150,6 @@ class NodeHostService : Service() {
     }
 
     companion object {
-        const val ACTION_START = "fun.eztools.locall.node.START"
         const val ACTION_RESUME = "fun.eztools.locall.node.RESUME"
         const val ACTION_STOP = "fun.eztools.locall.node.STOP"
         const val EXTRA_RESULT = "result"

@@ -976,6 +976,11 @@ export interface components {
             url: string;
         };
         AdaptivePath: {
+            /**
+             * Format: int64
+             * @description Receiver rate of the retained path after a completed comparison.
+             */
+            compared_bytes_per_second?: number | null;
             id: string;
             reason: components["schemas"]["PathDecisionReason"];
         };
@@ -995,6 +1000,8 @@ export interface components {
             /** Format: int32 */
             port: number;
         };
+        /** @enum {string} */
+        CellularPolicy: "fallback" | "auto" | "never";
         Channel: {
             key: string;
             name: string;
@@ -1096,6 +1103,8 @@ export interface components {
             parallel?: null | components["schemas"]["Parallelism"];
             peer_id: string;
             protocol: components["schemas"]["Protocol"];
+            provider_enabled: boolean;
+            service_enabled: boolean;
             service_id: string;
             service_name?: string | null;
             status: components["schemas"]["EntryStatus"];
@@ -1110,6 +1119,7 @@ export interface components {
             service_connections: components["schemas"]["ServiceConnection"][];
         };
         DiagnosticService: {
+            enabled: boolean;
             endpoints: components["schemas"]["DiagnosticEndpoint"][];
             id: string;
             kind: components["schemas"]["ServiceKind"];
@@ -1158,6 +1168,7 @@ export interface components {
             /** @enum {string} */
             mode: "system";
         } | {
+            cellular?: null | components["schemas"]["CellularPolicy"];
             /** @enum {string} */
             mode: "prefer_physical";
         } | {
@@ -1176,6 +1187,7 @@ export interface components {
         EndpointState: "ready" | "waiting" | "needs_mapping";
         Entry: {
             discovered: boolean;
+            /** @description Per-port intent survives either side disabling the service. */
             enabled: boolean;
             endpoint_id: string;
             id: string;
@@ -1183,11 +1195,13 @@ export interface components {
             listen_addr: string;
             peer_id: string;
             protocol: components["schemas"]["Protocol"];
+            provider_enabled?: boolean;
+            service_enabled?: boolean;
             service_id: string;
             status: components["schemas"]["EntryStatus"];
         };
         /** @enum {string} */
-        EntryAccess: "ready" | "paused" | "stopped" | "port_in_use" | "group_conflict" | "approval_required" | "adapter_unsupported" | "blocked" | "pairing_required" | "revoked" | "needs_mapping" | "waiting_for_target" | "reconnecting" | "disconnected" | "udp_unavailable" | "tcp_unavailable" | "relay_unavailable" | "grant_required" | "target_unavailable";
+        EntryAccess: "ready" | "paused" | "service_disabled" | "provider_disabled" | "stopped" | "port_in_use" | "group_conflict" | "approval_required" | "adapter_unsupported" | "blocked" | "pairing_required" | "revoked" | "needs_mapping" | "waiting_for_target" | "reconnecting" | "disconnected" | "udp_unavailable" | "tcp_unavailable" | "relay_unavailable" | "grant_required" | "target_unavailable";
         EntryPort: {
             endpoint_id: string;
             /** Format: int32 */
@@ -1265,15 +1279,43 @@ export interface components {
         InvitationRequest: {
             lan?: boolean;
         };
+        /**
+         * @description Only a network prefix is exposed. A dial with no connected socket can
+         *     still have an unambiguous local prefix on the outgoing interface.
+         */
+        Ipv6PrefixInfo: {
+            from_socket: boolean;
+            network: string;
+            /** @description Unknown when no router has been observed advertising this prefix. */
+            next_hop_advertises?: boolean | null;
+        };
+        /**
+         * @description Current host route for one IPv6 destination. A network may expose its
+         *     default routers without identifying the next hop for this destination.
+         */
+        Ipv6RouteInfo: {
+            gateway_count?: number | null;
+            interface: string;
+            next_hop?: string | null;
+            prefix?: null | components["schemas"]["Ipv6PrefixInfo"];
+            routers: components["schemas"]["Ipv6RouterInfo"][];
+        };
+        Ipv6RouterInfo: {
+            address: string;
+            prefixes: string[];
+        };
         LanDiscovery: {
             reason?: string | null;
             status: components["schemas"]["LanDiscoveryStatus"];
         };
         /** @enum {string} */
         LanDiscoveryStatus: "active" | "disabled" | "unavailable";
+        /** @enum {string} */
+        LinkChange: "path" | "status";
         LinkCheck: {
             /** Format: int64 */
             at: number;
+            diagnosis: components["schemas"]["LinkDiagnosis"];
             directory_error?: null | components["schemas"]["CoreError"];
             /** Format: double */
             directory_ms: number;
@@ -1285,12 +1327,15 @@ export interface components {
             proxy: components["schemas"]["ProxyCheck"];
             remote: components["schemas"]["DiscoveryCheck"];
         };
+        /** @enum {string} */
+        LinkDiagnosis: "responded" | "directory_error" | "fixed_mismatch" | "fixed_unreachable" | "peer_unreachable" | "no_discovery" | "lan_missing" | "proxy_unreachable" | "relay_unavailable" | "record_missing" | "lookup_failed";
         /**
          * @description End of the previously selected path or of the connection carrying it.
          * @enum {string}
          */
         LinkEnd: "idle" | "path_timeout" | "network_change" | "peer_retired" | "path_retired" | "connection_timeout" | "peer_closed" | "connection_closed";
         LinkHistory: {
+            ipv6_route?: null | components["schemas"]["Ipv6RouteInfo"];
             /**
              * Format: int64
              * @description Server time so a remote dashboard need not share the node's clock.
@@ -1327,6 +1372,7 @@ export interface components {
         LinkSample: {
             /** Format: int64 */
             at: number;
+            change?: null | components["schemas"]["LinkChange"];
             decision_reason?: null | components["schemas"]["PathDecisionReason"];
             ended?: null | components["schemas"]["LinkEnd"];
             error_code?: string | null;
@@ -1335,6 +1381,16 @@ export interface components {
             lost_packets?: number | null;
             path_id?: string | null;
             rate?: null | components["schemas"]["ServiceTrafficRate"];
+            /**
+             * Format: int64
+             * @description Interval between service reads across a path loss. May include application idle time.
+             */
+            receive_gap_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Time on consecutive relay paths before leaving the relay transport.
+             */
+            relay_duration_ms?: number | null;
             route?: null | components["schemas"]["LivePath"];
             /**
              * Format: int64
@@ -1445,12 +1501,14 @@ export interface components {
             interfaces: components["schemas"]["Interface"][];
             scope: string[];
             supported_modes: string[];
+            supports_cellular_policy: boolean;
         };
         /** @enum {string} */
         NetworkSetting: "egress" | "infrastructure" | "direct_port" | "tcp" | "transport";
         NetworkStatus: {
             active_egress?: null | components["schemas"]["Egress"];
             active_transport?: null | components["schemas"]["TransportSettings"];
+            mobile_network?: null | components["schemas"]["InterfaceKind"];
             network_pending: components["schemas"]["NetworkSetting"][];
         };
         NodeView: components["schemas"]["NetworkStatus"] & {
@@ -1462,6 +1520,7 @@ export interface components {
             program_rules: boolean;
             runtime: components["schemas"]["RuntimeState"];
             service_connections: components["schemas"]["ServiceConnection"][];
+            version: string;
         };
         OpenPath: {
             /** @description QUIC path IDs are shared by the two ends of one connection. */
@@ -1564,7 +1623,7 @@ export interface components {
             action: "auto";
         };
         /** @enum {string} */
-        PathDecisionReason: "required" | "temporary" | "pinned" | "fallback" | "direct" | "relay" | "latency" | "bandwidth" | "quality" | "trial" | "delivery" | "restored";
+        PathDecisionReason: "required" | "temporary" | "pinned" | "fallback" | "direct" | "relay" | "latency" | "bandwidth" | "quality" | "trial" | "delivery" | "restored" | "inconclusive" | "realtime";
         PathPreference: {
             adaptive?: null | components["schemas"]["AdaptivePath"];
             pinned?: null | components["schemas"]["PathTarget"];
@@ -1577,6 +1636,7 @@ export interface components {
             path_id: string;
             /** Format: double */
             rtt_ms?: number | null;
+            target: components["schemas"]["PathTarget"];
         };
         PathResult: {
             probes: components["schemas"]["PathProbe"][];
@@ -1654,6 +1714,11 @@ export interface components {
             rtt_ms?: number | null;
             status: components["schemas"]["StationStatus"];
         };
+        /**
+         * @description TCP and relay carriers use the QUIC controllers that do not need a rate target.
+         * @enum {string}
+         */
+        ReliableCongestion: "auto" | "cubic" | "bbr3";
         /** @description Only the public data needed for access goes into a peer's service directory. */
         RemoteAdapter: {
             approved?: boolean;
@@ -1675,6 +1740,8 @@ export interface components {
         RemoteService: {
             adapter?: null | components["schemas"]["RemoteAdapter"];
             available: boolean;
+            /** @description The provider can stop access without revoking this grant. */
+            enabled?: boolean;
             endpoints: components["schemas"]["RemoteEndpoint"][];
             /** Format: int64 */
             expires_at?: number | null;
@@ -1687,7 +1754,7 @@ export interface components {
             target_generation: number;
         };
         /** @enum {string} */
-        RuntimeState: "stopped" | "starting" | "running" | "stopping" | "failed";
+        RuntimeState: "stopped" | "starting" | "running" | "waiting" | "stopping" | "failed";
         /** @description Effective sender settings for a single QUIC path. */
         SendProfile: {
             /** @enum {string} */
@@ -1704,6 +1771,7 @@ export interface components {
         };
         Service: {
             adapter?: null | components["schemas"]["AdapterBinding"];
+            enabled?: boolean;
             endpoints: components["schemas"]["ServiceEndpoint"][];
             id: string;
             kind: components["schemas"]["ServiceKind"];
@@ -1802,6 +1870,8 @@ export interface components {
             /** Format: int32 */
             local_port: number;
             /** Format: int64 */
+            lost_packets: number;
+            /** Format: int64 */
             received_bytes: number;
             /** Format: int32 */
             remote_port: number;
@@ -1809,6 +1879,9 @@ export interface components {
             rtt_ms: number;
             /** Format: int64 */
             sent_bytes: number;
+            /** Format: int64 */
+            sent_packets: number;
+            tcp?: null | components["schemas"]["TcpCarrierStats"];
         };
         ServicePreview: {
             affected: components["schemas"]["ServiceUser"][];
@@ -1870,6 +1943,8 @@ export interface components {
             /** Format: int32 */
             download_mbps?: number | null;
             loss_compensation?: boolean | null;
+            relay_congestion?: null | components["schemas"]["ReliableCongestion"];
+            tcp_congestion?: null | components["schemas"]["ReliableCongestion"];
             /** Format: int32 */
             upload_mbps?: number | null;
         };
@@ -1942,6 +2017,9 @@ export interface components {
             provider_name: string;
             service: components["schemas"]["RemoteService"];
         };
+        ShareOfferView: components["schemas"]["ShareOffer"] & {
+            ready_entry?: null | components["schemas"]["EntryView"];
+        };
         SharePreview: {
             invitation: string;
         };
@@ -2005,37 +2083,84 @@ export interface components {
             at: number;
             error?: null | components["schemas"]["CoreError"];
             families: components["schemas"]["TcpFamilyResult"][];
+            /** @description Included a public candidate assuming the NAT preserves the local TCP port. */
+            inferred_port?: boolean;
             /** Format: int32 */
             ip_version?: number | null;
+            /**
+             * Format: int32
+             * @description The listener port of the winning socket, or the first one to connect before a failed handshake.
+             */
+            listener_port?: number | null;
             local_egress?: null | components["schemas"]["LocalEgress"];
+            /** Format: int32 */
+            requested_ip_version?: number | null;
+            retried?: boolean;
+            reused?: boolean;
             source: components["schemas"]["TcpSource"];
             stage: components["schemas"]["TcpStage"];
             timings: components["schemas"]["TcpTimings"];
         };
         /** @enum {string} */
         TcpCarrierState: "idle" | "connecting" | "ready" | "failed";
+        /** @description Local counters for the entire TCP socket, including other services sharing it. */
+        TcpCarrierStats: {
+            /** Format: int64 */
+            blocked_ms: number;
+            /** Format: int64 */
+            dropped_packets: number;
+            queued_packets: number;
+            socket?: null | components["schemas"]["TcpSocketStats"];
+        };
         TcpFamilyResult: {
+            bind_failures?: number;
+            /** @description Outbound sockets, excluding failed binds and inbound connections. */
+            dial_count?: number;
             /** Format: double */
             elapsed_ms: number;
             error?: null | components["schemas"]["CoreError"];
             /** Format: int32 */
             ip_version: number;
+            /** @description Outbound sockets that returned ConnectionRefused, including mixed outcomes. */
+            refused_count?: number;
             stage: components["schemas"]["TcpStage"];
+            /** @description Another family won this round. The stage preserves the last observation. */
+            superseded?: boolean;
         };
         TcpSettings: {
             bind?: string | null;
             candidate?: string | null;
             disable_port_mapping?: boolean;
         };
+        TcpSocketStats: {
+            /** Format: int64 */
+            congestion_window_bytes: number;
+            /**
+             * Format: int64
+             * @description Estimated from outstanding segments on Linux.
+             */
+            in_flight_bytes?: number | null;
+            /** Format: int64 */
+            retransmitted_bytes?: number | null;
+            /** Format: double */
+            rtt_ms: number;
+            /** Format: int64 */
+            unsent_bytes?: number | null;
+        };
         /** @enum {string} */
-        TcpSource: "fixed" | "negotiated" | "listener";
+        TcpSource: "fixed" | "advertised" | "negotiated" | "listener";
         /** @enum {string} */
-        TcpStage: "skipped" | "resolve" | "bind" | "dial" | "accept" | "handshake" | "connected" | "ready" | "validate" | "validated";
+        TcpStage: "resolve" | "bind" | "dial" | "accept" | "handshake" | "connected" | "ready" | "validate" | "validated" | "probe" | "probed";
         TcpTimings: {
             /** Format: double */
             connect_ms?: number | null;
             /** Format: double */
             exchange_ms?: number | null;
+            /**
+             * Format: double
+             * @description From the first connected socket in the selected family to Locall channel readiness.
+             */
+            handshake_ms?: number | null;
             /** Format: double */
             sync_ms?: number | null;
             /**
@@ -2060,6 +2185,8 @@ export interface components {
              * @default 0
              */
             receive_window_mib: number;
+            /** @default auto */
+            relay_congestion: components["schemas"]["ReliableCongestion"];
             /**
              * Format: int32
              * @default 0
@@ -2070,6 +2197,8 @@ export interface components {
              * @default 0
              */
             stream_window_mib: number;
+            /** @default auto */
+            tcp_congestion: components["schemas"]["ReliableCongestion"];
             /**
              * Format: int32
              * @default 0
@@ -2084,8 +2213,11 @@ export interface components {
             enabled?: boolean | null;
             /** Format: int32 */
             port?: number | null;
+            /** @description Applies to all saved entries of this service on this device. */
+            service_enabled?: boolean | null;
         };
         UpdateService: {
+            enabled?: boolean | null;
             /** @description Peer IDs covered by the editor's confirmation of the preview. */
             expected_revocations?: string[] | null;
             /**
@@ -2103,6 +2235,8 @@ export interface components {
             /** Format: int32 */
             download_mbps?: number | null;
             loss_compensation?: boolean | null;
+            relay_congestion?: null | components["schemas"]["ReliableCongestion"];
+            tcp_congestion?: null | components["schemas"]["ReliableCongestion"];
             /** Format: int32 */
             upload_mbps?: number | null;
         };
@@ -2137,10 +2271,12 @@ export interface components {
             loss_compensation?: boolean | null;
             /** Format: int32 */
             receive_window_mib?: number | null;
+            relay_congestion?: null | components["schemas"]["ReliableCongestion"];
             /** Format: int32 */
             send_window_mib?: number | null;
             /** Format: int32 */
             stream_window_mib?: number | null;
+            tcp_congestion?: null | components["schemas"]["ReliableCongestion"];
             /** Format: int32 */
             upload_mbps?: number | null;
         };
@@ -2153,6 +2289,8 @@ export interface components {
         UsedServiceView: {
             conflicts: components["schemas"]["PortConflict"][];
             entries: components["schemas"]["EntryView"][];
+            peer_id: string;
+            service_id: string;
         };
     };
     responses: never;
@@ -4048,7 +4186,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ShareOffer"];
+                    "application/json": components["schemas"]["ShareOfferView"];
                 };
             };
         };

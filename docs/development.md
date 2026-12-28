@@ -68,6 +68,7 @@ bun run dev
 | `bun run build:web` | 在 `web/dist/` 生成管理页 |
 | `bun run generate icons` | 从 [SVG 母版](../branding/README.md) 生成管理页、桌面和移动端图标 |
 | `bun run generate notices` | 在 `packaging/third-party/` 生成桌面依赖许可清单 |
+| `bun run generate version` | 按工作区版本更新 Cargo.lock、OpenAPI 和 iOS 工程 |
 
 HTTP 接口变更时一并提交生成的 API 文件。UniFFI 接口变更时一并提交两端绑定。
 
@@ -78,8 +79,10 @@ HTTP 接口变更时一并提交生成的 API 文件。UniFFI 接口变更时一
 | 身份、配对、规则变更和授权 | [领域测试](../crates/core/tests/domain.rs) |
 | 双节点转发、UDP、撤权与测速 | [传输测试](../crates/core/tests/transport.rs) |
 | 管理会话、设置和 API 响应 | [管理测试](../crates/manage/tests/management.rs) |
-| 共享重试、名称、服务展示和原生操作 | [管理页测试](../web/tests) |
-| CLI 偏好和语言选择 | [语言测试](../crates/daemon/tests/language.rs) |
+| 接入续办、网络编辑和移动端投递 | [分享](../web/tests/shareService.test.ts) · [设置](../web/tests/settings.test.ts) · [原生桥接](../web/tests/native.test.ts) |
+| CLI 目标选择、接入重试和语言偏好 | [选择器](../crates/daemon/src/cli/selector.rs) · [入口](../crates/daemon/src/cli/entry.rs) · [语言测试](../crates/daemon/tests/language.rs) |
+
+[多端口聚合测试](../crates/core/tests/transport.rs)先等端口对就绪，再用单条流收发 1 MiB。两步各限 8 秒。失败时按阶段查看选中链路、实际端口对、重试间隔和收发字节数。
 
 ### 界面语言
 
@@ -107,9 +110,17 @@ cargo install cargo-about --version 0.9.3 --locked
 
 ### 发布版本
 
-在 [Locall 发布仓库](https://github.com/shengyusi-SYS/locall)推送版本标签（如 `v0.1.0`）时，GitHub Actions 构建一次管理页和许可清单，随后并行打包各平台。带有预发布后缀的标签（如 `v0.1.0-rc.1`）生成预发布版本。推送分支不会发布。
+在 [Cargo.toml](../Cargo.toml) 修改 `workspace.package.version`，运行 `bun run generate version`，提交生成的变更。Apple 应用和 Windows 文件属性使用数字版本，Android 的 `versionCode` 沿用工作流构建号。
+
+覆盖升级时，用上一版安装包配对两台设备，共享网页并修改接收端口。保留一种可用的寻址方式，离线环境可用固定地址。退出节点，覆盖安装后用原数据目录启动，核对设备 ID、配对、授权和原网址。安装包版本应与 `locall --version`、`locall status` 和设置页一致。
+
+按上一个公开版本整理中英文变更说明，放在 `docs/releases/<版本号>.md`，例如 [0.2.0](releases/0.2.0.md)。新建 Release 时直接使用该文件，缺省时由 GitHub 生成。
+
+在 [Locall 发布仓库](https://github.com/shengyusi-SYS/locall)推送匹配的版本标签（如 `v0.2.0`）。GitHub Actions 核对版本后构建管理页和许可清单，随后并行打包各平台。带有预发布后缀的标签（如 `v0.2.0-rc.1`）生成预发布版本。推送分支不会发布。
 
 桌面安装包、便携包、签名 APK 和 `SHA256SUMS` 一起上传到 [Releases](https://github.com/shengyusi-SYS/locall/releases)。官网使用稳定版附件的固定文件名。未签名的 iOS 归档在对应工作流的 `ios-unsigned` 中下载。
+
+某个平台失败时，在原工作流选择 **Re-run failed jobs**，复用已成功的构建。所有平台成功后才发布。[发布脚本](../scripts/publish.ts)遇到同标签的 Release 时只补缺失包，已有包沿用 GitHub 记录的 SHA-256，清单有变化才更新。同标签的草稿补齐后发布。
 
 ## 从本仓库部署中继
 

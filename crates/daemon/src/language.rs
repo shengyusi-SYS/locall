@@ -196,11 +196,11 @@ pub fn channel(sunshine: bool, name: &str) -> String {
 }
 
 fn lookup(namespace: &str, text: &str) -> String {
+    translation(namespace, text).unwrap_or_else(|| text.to_owned())
+}
+
+pub(crate) fn translation(namespace: &str, text: &str) -> Option<String> {
     let key = format!("{namespace}.{text}");
     let translated = rust_i18n::t!(key.as_str());
-    if translated == key {
-        text.to_owned()
-    } else {
-        translated.into_owned()
-    }
+    (translated != key).then(|| translated.into_owned())
 }

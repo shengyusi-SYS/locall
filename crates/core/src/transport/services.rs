@@ -1,45 +1,45 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
     sync::{Arc, Mutex},
 };
 
 use bytes::BytesMut;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, PathId, RecvStream, SendStream};
 use noq::StreamAffinity;
 use tokio::{
-    io::{AsyncReadExt, copy_bidirectional},
     net::TcpStream,
     sync::{Mutex as AsyncMutex, oneshot, watch},
     time::{Instant, timeout},
 };
-use tokio_util::io::InspectWriter;
 
 use crate::{
-    ConnectionPath, CoreError, Entry, LinkEnd, LinkMode, Node, Result, SendProfile,
+    ConnectionPath, CoreError, Entry, LinkEnd, LinkMode, Node, Result, SendProfile, SenderProfiles,
     ServiceConnection, ServiceConnectionKey as Key, ServiceConnectionState, ServiceDirection,
-    ServiceLink, ServiceLinkQuality,
+    ServiceLink, ServiceLinkQuality, ServicePaths,
     protocol::{self, Envelope, Response, ServiceRequest},
 };
 
 mod adaptive;
 mod datagrams;
 mod demand;
+mod flow;
 mod links;
 mod measurement;
 mod monitoring;
 mod parallel;
 mod policy;
 mod routing;
+mod tcp;
 mod udp;
 use monitoring::Activity;
 
 use super::{
     CONNECT_WAIT, TARGET_WAIT, TransportRuntime,
-    links::{History, Reading, connection_end, relay_host},
+    control::incompatible,
+    links::{DirectPath, History, Reading, connection_end, relay_host},
     peer_error,
     peers::IDLE_LEASE,
-    send_control, stream_ended,
+    send_control,
     tcp::TcpSubscription,
 };
 
@@ -83,6 +83,14 @@ struct Slot {
     idle_released_at: Option<i64>,
 }
 
+// Keep the slot alive while preparing an outgoing request. A settings change
+// replaces the dial lock, invalidating the pending bind but retaining counters.
+struct Outgoing<'a> {
+    key: &'a Key,
+    dial: Arc<AsyncMutex<()>>,
+    activity: Arc<Activity>,
+}
+
 impl Slot {
     fn retire(&mut self, reason: &[u8]) {
         let Some(session) = self.session.take() else {
@@ -101,6 +109,7 @@ impl Slot {
 
     fn install(&mut self, session: Arc<Session>) {
         self.retire(b"replaced");
+        self.activity.tcp.new_session();
         self.idle_released_at = None;
         self.session = Some(session);
         self.activity.reset_counters();
@@ -144,7 +153,7 @@ impl Slot {
 
 struct Session {
     connection: Connection,
-    sender: SendProfile,
+    sender: SenderProfiles,
     link: ServiceLink,
     routing: links::Routing,
     quality: Mutex<adaptive::Quality>,
@@ -155,25 +164,28 @@ struct Session {
     next_udp: std::sync::atomic::AtomicU32,
     tcp_ports: tokio::sync::Semaphore,
     udp_open: AsyncMutex<()>,
-    tcp_validation: Mutex<Option<crate::TcpAttempt>>,
     activity: Arc<Activity>,
 }
 
 struct Usage {
     leases: usize,
+    business_flows: usize,
     active_flows: usize,
+    failover_checks: Option<Arc<[PathId]>>,
+    fast_paths: Option<Arc<[PathId]>>,
     idle_since: Instant,
 }
 
 struct Lease {
     session: Arc<Session>,
-    active: bool,
 }
+
+type Streams = (SendStream, RecvStream);
 
 impl Session {
     fn new(
         connection: Connection,
-        sender: SendProfile,
+        sender: SenderProfiles,
         link: ServiceLink,
         activity: Arc<Activity>,
         routing: links::Routing,
@@ -190,10 +202,12 @@ impl Session {
             next_udp: std::sync::atomic::AtomicU32::new(1),
             tcp_ports: tokio::sync::Semaphore::new(link.extra_ports()),
             udp_open: AsyncMutex::new(()),
-            tcp_validation: Mutex::default(),
             usage: Mutex::new(Usage {
                 leases: 0,
+                business_flows: 0,
                 active_flows: 0,
+                failover_checks: None,
+                fast_paths: None,
                 idle_since: Instant::now(),
             }),
             activity,
@@ -204,7 +218,6 @@ impl Session {
         self.usage.lock().unwrap().leases += 1;
         Lease {
             session: self.clone(),
-            active: false,
         }
     }
 
@@ -213,7 +226,7 @@ impl Session {
         node: &Node,
         request: ServiceRequest,
         affinity: StreamAffinity,
-    ) -> Result<(SendStream, RecvStream)> {
+    ) -> Result<Streams> {
         let (mut send, recv) = self.connection.open_bi().await.map_err(peer_error)?;
         send.set_affinity(affinity).map_err(peer_error)?;
         send_control(node, &mut send, request).await?;
@@ -230,17 +243,9 @@ impl Session {
         }
     }
 
-    async fn open_channel(
-        &self,
-        node: &Node,
-        request: ServiceRequest,
-        affinity: StreamAffinity,
-    ) -> Result<(Response, SendStream, RecvStream, BytesMut)> {
-        let (send, mut recv) = self.start_channel(node, request, affinity).await?;
-        let (response, prefix) = protocol::read_message(&mut recv)
-            .await
-            .map_err(peer_error)?;
-        Ok((self.accept_reply(node, response).await?, send, recv, prefix))
+    async fn read_reply(&self, node: &Node, recv: &mut RecvStream) -> Result<(Response, BytesMut)> {
+        let (response, prefix) = protocol::read_message(recv).await.map_err(peer_error)?;
+        Ok((self.accept_reply(node, response).await?, prefix))
     }
 
     fn expired(&self) -> Option<LinkEnd> {
@@ -319,94 +324,16 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut usage = self.session.usage.lock().unwrap();
         usage.leases -= 1;
-        if self.active {
-            usage.active_flows -= 1;
-        }
         if usage.leases == 0 {
             usage.idle_since = Instant::now();
         }
     }
 }
 
-impl Lease {
-    // The handshake ends the attempt. Subsequent I/O affects the live flow only.
-    async fn admit<T>(
-        &mut self,
-        endpoint_id: &str,
-        handshake: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let result = timeout(CONNECT_WAIT, handshake).await.unwrap_or_else(|_| {
-            Err(CoreError::new(
-                "CONNECT_TIMEOUT",
-                "Service connection timed out",
-            ))
-        });
-        self.session
-            .activity
-            .attempt(endpoint_id, result.as_ref().err().cloned());
-        let channel = result?;
-        self.session.usage.lock().unwrap().active_flows += 1;
-        self.active = true;
-        Ok(channel)
-    }
-
-    async fn forward(
-        self,
-        mut tcp: TcpStream,
-        send: SendStream,
-        recv: RecvStream,
-        prefix: BytesMut,
-    ) -> Result<()> {
-        let activity = &self.session.activity;
-        let sender = send.clone();
-        let (read, write) = tcp.split();
-        let write = self.session.pressure.receiver.writer(write);
-        let mut tcp = tokio::io::join(
-            read,
-            InspectWriter::new(write, |bytes: &[u8]| activity.received(bytes.len())),
-        );
-        let send = self.session.pressure.sender.writer(send);
-        let send = InspectWriter::new(send, |bytes: &[u8]| activity.sent(bytes.len()));
-        let mut stream = tokio::io::join(Cursor::new(prefix).chain(recv), send);
-        self.on_path(sender, links::Route::affinity, async {
-            stream_ended(copy_bidirectional(&mut tcp, &mut stream).await)
-        })
+async fn service_handshake<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(CONNECT_WAIT, operation)
         .await
-    }
-
-    /// Track path changes even when a flow is waiting for send credit. The
-    /// control stream that owns a datagram mapping must follow its data too.
-    async fn on_path(
-        &self,
-        mut sender: SendStream,
-        policy: fn(&links::Route) -> StreamAffinity,
-        copy: impl Future<Output = Result<()>>,
-    ) -> Result<()> {
-        let mut path = self.session.path.subscribe();
-        let Some(affinity) = path.borrow_and_update().as_ref().map(policy) else {
-            let _ = sender.reset(0u32.into());
-            return Err(self.session.unavailable());
-        };
-        sender.set_affinity(affinity).map_err(peer_error)?;
-        tokio::pin!(copy);
-        loop {
-            tokio::select! {
-                result = &mut copy => return result,
-                _ = path.changed() => {},
-            }
-            let current = path.borrow_and_update();
-            let affinity = match current.as_ref() {
-                Some(route) => policy(route),
-                None if self.session.link.mode == LinkMode::Auto => StreamAffinity::Block,
-                None => {
-                    let _ = sender.reset(0u32.into());
-                    return Err(self.session.unavailable());
-                }
-            };
-            // A half-closed sender can still be receiving the response.
-            let _ = sender.set_affinity(affinity);
-        }
-    }
+        .map_err(|_| CoreError::new("CONNECT_TIMEOUT", "Service connection timed out"))?
 }
 
 impl Services {
@@ -442,24 +369,21 @@ impl Services {
     }
 
     pub(super) fn refresh_routes(&self, tracker: &super::tracker::Tracker) {
-        self.for_each_live(|session| {
-            session.tcp_validation.lock().unwrap().take();
-            session.refresh_route(tracker);
-        });
+        for slot in self.0.lock().unwrap().values() {
+            slot.activity.tcp.clear();
+            if let Some(session) = slot.live_session() {
+                session.refresh_route(tracker);
+            }
+        }
     }
 
-    /// Snapshot only live, validated UDP routes for the peer. No address cache
+    /// Snapshot only live, validated direct routes for the peer. No address cache
     /// survives a path change, service removal, or network rebind.
-    pub(super) fn udp_routes(
-        &self,
-        peer: iroh::EndpointId,
-    ) -> Vec<(Connection, iroh::endpoint::PathId)> {
+    pub(super) fn direct_routes(&self, peer: iroh::EndpointId) -> Vec<(DirectPath, bool)> {
         let mut routes = Vec::new();
         self.for_each_live(|session| {
             if session.connection.remote_id() == peer {
-                for id in session.udp_paths() {
-                    routes.push((session.connection.clone(), id));
-                }
+                session.direct_paths(&mut routes);
             }
         });
         routes
@@ -474,7 +398,6 @@ impl Services {
                 let mut history = slot.activity.history();
                 if let Some(session) = slot.live_session() {
                     let paths = session.routes();
-                    history.tcp_attempt = session.tcp_validation.lock().unwrap().clone();
                     history.routing = Some(paths.routing);
                     history.open_paths = paths.open_paths;
                 }
@@ -483,11 +406,15 @@ impl Services {
             .unwrap_or_else(|| History::default().snapshot())
     }
 
-    fn prepare(&self, key: &Key) -> (Arc<AsyncMutex<()>>, Arc<Activity>) {
+    fn prepare<'a>(&self, key: &'a Key) -> Outgoing<'a> {
         let mut entries = self.0.lock().unwrap();
         let slot = entries.entry(key.clone()).or_default();
         slot.idle_released_at = None;
-        (slot.dial.clone(), slot.activity.clone())
+        Outgoing {
+            key,
+            dial: slot.dial.clone(),
+            activity: slot.activity.clone(),
+        }
     }
 
     fn lease(&self, key: &Key) -> Option<Lease> {
@@ -495,11 +422,18 @@ impl Services {
         Some(entries.get(key)?.live_session()?.lease())
     }
 
+    fn lease_by_session(&self, id: &str) -> Option<(Key, Lease)> {
+        self.0.lock().unwrap().iter().find_map(|(key, slot)| {
+            let session = slot.live_session()?;
+            (session.routing.id == id).then(|| (key.clone(), session.lease()))
+        })
+    }
+
     fn insert_incoming(
         &self,
         key: Key,
         connection: Connection,
-        sender: SendProfile,
+        sender: SenderProfiles,
         link: ServiceLink,
         routing: links::Routing,
     ) -> Arc<Session> {
@@ -510,17 +444,12 @@ impl Services {
         session
     }
 
-    fn insert_outgoing(
-        &self,
-        key: &Key,
-        dial: &Arc<AsyncMutex<()>>,
-        session: Arc<Session>,
-    ) -> Result<()> {
+    fn insert_outgoing(&self, pending: &Outgoing<'_>, session: Arc<Session>) -> Result<()> {
         let mut entries = self.0.lock().unwrap();
         let slot = entries
-            .get_mut(key)
+            .get_mut(pending.key)
             .ok_or_else(|| CoreError::new("PAIR_REQUIRED", "Device unpaired"))?;
-        if !Arc::ptr_eq(&slot.dial, dial) {
+        if !Arc::ptr_eq(&slot.dial, &pending.dial) {
             return Err(CoreError::new(
                 "SERVICE_RULE_CHANGED",
                 "Service settings changed. Reconnect",
@@ -549,7 +478,6 @@ impl TransportRuntime {
             .iter()
             .map(|entry| (entry.peer_id.as_str(), entry.service_id.as_str()))
             .collect();
-        let mut tcp_peers = HashSet::new();
         self.services.0.lock().unwrap().retain(|key, slot| {
             let dialing = Arc::strong_count(&slot.dial) > 1;
             let mut ended = None;
@@ -558,8 +486,6 @@ impl TransportRuntime {
                 if let Some(reason) = ended {
                     slot.idle_released_at = (reason == LinkEnd::Idle).then(crate::model::now_ms);
                     slot.session = None;
-                } else if session.needs_tcp() {
-                    tcp_peers.insert(session.connection.remote_id());
                 }
             }
             let (recent, observation) = slot.activity.observe(slot.session.as_deref(), ended);
@@ -572,15 +498,13 @@ impl TransportRuntime {
                     && (key.direction == ServiceDirection::Incoming
                         || entries.contains(&(key.peer_id.as_str(), key.service_id.as_str()))))
         });
-        for peer in tcp_peers {
-            self.maybe_connect_tcp(node, peer, None);
-        }
     }
 }
 
 impl Node {
     async fn entry_key(&self, id: &str) -> Result<Key> {
         let entry = self.entry(id).await?;
+        entry.check_service()?;
         if !entry.enabled {
             return Err(CoreError::new("ENTRY_PAUSED", "Resume this entry first"));
         }
@@ -608,8 +532,30 @@ impl TransportRuntime {
                 "Wait for the other device to connect before testing",
             ));
         }
-        let (dial, activity) = self.services.prepare(key);
-        self.outgoing_service(node, key, &dial, &activity).await
+        let pending = self.services.prepare(key);
+        service_handshake(self.bind_outgoing(node, &pending)).await
+    }
+
+    pub(crate) fn active_paths(&self) -> Vec<ServicePaths> {
+        self.services
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, slot)| {
+                let paths = slot.live_session()?.routes();
+                Some(ServicePaths {
+                    peer_id: key.peer_id.clone(),
+                    peer_name: None,
+                    service_id: key.service_id.clone(),
+                    service_name: None,
+                    direction: key.direction,
+                    local_egress: paths.local_egress,
+                    routing: paths.routing,
+                    open_paths: paths.open_paths,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn service_connections(&self) -> Vec<ServiceConnection> {
@@ -660,41 +606,25 @@ impl TransportRuntime {
             .mode
             .allows(ConnectionPath::Tcp)
             .then_some(routes);
-        self.connect_preferred_tcp(node, session);
         self.maintain_ports(node, session);
         let session = session.clone();
         let receiver = session.clone();
         self.spawn(async move { receiver.drive_datagrams().await });
         let infrastructure = self.infrastructure.clone();
+        let runtime = self.clone();
         let node = node.clone();
         self.spawn(async move {
             tokio::select! {
                 _ = session.watch_paths(routes, &infrastructure) => {}
+                _ = runtime.restore_tcp(&node, &session), if session.link.mode.allows(ConnectionPath::Tcp) => {}
                 _ = session.remember_paths(&node) => {}
             }
         });
     }
 
-    async fn outgoing_service(
-        &self,
-        node: &Node,
-        key: &Key,
-        dial: &Arc<AsyncMutex<()>>,
-        activity: &Arc<Activity>,
-    ) -> Result<Lease> {
-        timeout(CONNECT_WAIT, self.bind_outgoing(node, key, dial, activity))
-            .await
-            .map_err(|_| CoreError::new("CONNECT_TIMEOUT", "Service connection timed out"))?
-    }
-
-    async fn bind_outgoing(
-        &self,
-        node: &Node,
-        key: &Key,
-        dial: &Arc<AsyncMutex<()>>,
-        activity: &Arc<Activity>,
-    ) -> Result<Lease> {
-        let _dial = dial.lock().await;
+    async fn bind_outgoing(&self, node: &Node, pending: &Outgoing<'_>) -> Result<Lease> {
+        let key = pending.key;
+        let _dial = pending.dial.lock().await;
         if let Some(lease) = self.services.lease(key) {
             return Ok(lease);
         }
@@ -715,6 +645,7 @@ impl TransportRuntime {
             &mut send,
             ServiceRequest::Bind {
                 service_id: key.service_id.clone(),
+                tcp_plan: true,
                 download_mbps: tuning.download_mbps,
             },
         )
@@ -723,29 +654,25 @@ impl TransportRuntime {
         let (response, _): (Envelope<Response>, _) = protocol::read_message(&mut recv)
             .await
             .map_err(peer_error)?;
-        let (link, download_mbps, preference) = match response.message {
+        let (link, download_mbps, preference, tcp_plan) = match response.message {
             Response::ServiceBound {
                 link,
                 download_mbps,
                 preference,
-            } => (link, download_mbps, preference),
+                tcp_plan,
+            } => (link, download_mbps, preference, tcp_plan),
             Response::Error(error) => return Err(error),
-            _ => {
-                return Err(CoreError::new(
-                    "VERSION_UNSUPPORTED",
-                    "Incompatible device protocol",
-                ));
-            }
+            _ => return Err(incompatible()),
         };
         let session = Session::new(
             connection,
             tuning.negotiate(download_mbps),
             link,
-            activity.clone(),
-            links::Routing::new(preference, self),
+            pending.activity.clone(),
+            links::Routing::new(preference, tcp_plan, self),
         );
         let lease = session.lease();
-        self.services.insert_outgoing(key, dial, session.clone())?;
+        self.services.insert_outgoing(pending, session.clone())?;
         self.watch_service(node, &session, routes);
         let runtime = self.clone();
         let node = node.clone();
@@ -795,6 +722,7 @@ impl TransportRuntime {
             .map_err(peer_error)?;
         let ServiceRequest::Bind {
             service_id,
+            tcp_plan,
             download_mbps,
         } = request.message
         else {
@@ -820,7 +748,7 @@ impl TransportRuntime {
                         register_connection,
                         sender,
                         link,
-                        links::Routing::new(preference, &runtime),
+                        links::Routing::new(preference, tcp_plan, &runtime),
                     ),
                     tuning.download_mbps,
                 ))
@@ -842,6 +770,7 @@ impl TransportRuntime {
             &mut send,
             Response::ServiceBound {
                 link: session.link,
+                tcp_plan: true,
                 preference: session.routing.preference(),
                 download_mbps,
             },
@@ -856,7 +785,7 @@ impl TransportRuntime {
         &self,
         node: Node,
         provided_service: Option<String>,
-        mut lease: Lease,
+        lease: Lease,
         mut send: SendStream,
         mut recv: RecvStream,
     ) {
@@ -898,7 +827,7 @@ impl TransportRuntime {
                 provided,
                 ServiceRequest::ProbePath { .. }
                 | ServiceRequest::OpenPath(_)
-                | ServiceRequest::PrepareTcp { .. }
+                | ServiceRequest::PrepareTcp(_)
                 | ServiceRequest::ReviewPath { .. }
                 | ServiceRequest::Delivery { .. }
                 | ServiceRequest::JoinPath { .. }
@@ -930,12 +859,12 @@ impl TransportRuntime {
         let activity = lease.session.activity.clone();
         let _ = node.update_peer_name(&peer_id, request.node_name).await;
         // Keep the response stream here until the control queue registers the flow.
-        let (handoff, receive) = oneshot::channel::<SendStream>();
+        let (handoff, receive) = oneshot::channel::<Streams>();
         let result = async {
-            let route = lease.session.ready_path().await?;
+            lease.session.ready_path().await?;
             let permit = node.prepare_open(&peer_id, &service_id, &endpoint_id).await?;
             if let ServiceRequest::OpenUdp { digest, .. } = request.message {
-                return Self::serve_udp(&node, lease, permit, digest, route, receive, recv).await;
+                return Self::serve_udp(&node, lease, permit, digest, receive).await;
             }
             permit.verify_target(crate::Protocol::Tcp).await?;
             let tcp = tokio::select! {
@@ -948,17 +877,16 @@ impl TransportRuntime {
             let response_node = node.clone();
             let target_id = permit.endpoint_id.clone();
             node.spawn_flow(permit, async move {
-                let send = lease.admit(&target_id, async {
-                    let mut send = receive.await.map_err(|_| CoreError::internal())?;
+                let (flow, (send, recv)) = lease.admit(&target_id, receive, async |mut send, recv| {
                     send_control(&response_node, &mut send, Response::Ready).await?;
-                    Ok(send)
+                    Ok((send, recv))
                 }).await?;
-                lease.forward(tcp, send, recv, prefix).await
+                flow.forward(tcp, send, recv, prefix).await
             }).await
         }.await;
         match result {
             Ok(_) => {
-                let _ = handoff.send(send);
+                let _ = handoff.send((send, recv));
             }
             Err(error) => {
                 activity.attempt(&endpoint_id, Some(error.clone()));
@@ -966,55 +894,5 @@ impl TransportRuntime {
                 let _ = send.finish();
             }
         }
-    }
-
-    async fn prepare_access(
-        &self,
-        node: &Node,
-        entry: &Entry,
-        request: impl Future<Output = Result<ServiceRequest>>,
-    ) -> Result<(Lease, links::Route, ServiceRequest)> {
-        let key = Key::outgoing(entry);
-        let (dial, activity) = self.services.prepare(&key);
-        async {
-            let request = request.await?;
-            let lease = self.outgoing_service(node, &key, &dial, &activity).await?;
-            let route = lease.session.ready_path().await?;
-            Ok((lease, route, request))
-        }
-        .await
-        .inspect_err(|error: &CoreError| activity.attempt(&entry.endpoint_id, Some(error.clone())))
-    }
-
-    pub(crate) async fn forward_outgoing(
-        &self,
-        node: &Node,
-        entry: &Arc<Entry>,
-        tcp: TcpStream,
-    ) -> Result<()> {
-        let (mut lease, route, request) = self
-            .prepare_access(node, entry, async {
-                Ok(ServiceRequest::Open {
-                    endpoint_id: entry.endpoint_id.clone(),
-                })
-            })
-            .await?;
-        let session = lease.session.clone();
-        let (send, recv, prefix) = lease
-            .admit(&entry.endpoint_id, async {
-                let (response, send, recv, prefix) = session
-                    .open_channel(node, request, StreamAffinity::Sticky(route.id))
-                    .await?;
-                match response {
-                    Response::Ready => Ok((send, recv, prefix)),
-                    _ => Err(CoreError::new(
-                        "VERSION_UNSUPPORTED",
-                        "Incompatible device protocol",
-                    )),
-                }
-            })
-            .await?;
-        node.record_entry_error(entry, None).await;
-        lease.forward(tcp, send, recv, prefix).await
     }
 }

@@ -11,10 +11,20 @@ use reqwest::Method;
 use super::{
     Control,
     connection::{
-        active_path, entry_status, link_quality, milliseconds, scaled_amount, sender_label,
+        active_path, elapsed, entry_status, link_quality, milliseconds, scaled_amount, sender_label,
     },
-    device_id, find_entry, find_service, interactive, unique_label,
+    device_id,
+    entry::find as find_entry,
+    find_service, interactive, unique_label,
 };
+
+fn require_forwarding(state: &RuntimeState) -> Result<()> {
+    match state {
+        RuntimeState::Running => Ok(()),
+        RuntimeState::Waiting => bail!(tr!("status.waiting")),
+        _ => bail!(tr!("measure.start")),
+    }
+}
 
 pub(super) async fn entry(
     control: &Control,
@@ -29,9 +39,7 @@ pub(super) async fn entry(
                 control.get::<Vec<EntryView>>(&["entries"]),
                 control.get::<NodeView>(&["node"]),
             )?;
-            if node.runtime != RuntimeState::Running {
-                bail!(tr!("measure.start"));
-            }
+            require_forwarding(&node.runtime)?;
             let enabled: Vec<_> = crate::entries::by_service(&entries)
                 .into_iter()
                 .filter_map(|group| {
@@ -39,7 +47,10 @@ pub(super) async fn entry(
                         view.entry.enabled
                             && !matches!(
                                 view.access,
-                                EntryAccess::PairingRequired | EntryAccess::Revoked
+                                EntryAccess::PairingRequired
+                                    | EntryAccess::Revoked
+                                    | EntryAccess::ServiceDisabled
+                                    | EntryAccess::ProviderDisabled
                             )
                     })
                 })
@@ -95,9 +106,7 @@ pub(super) async fn shared(
         Some(device) => device_id(control, device).await?,
         None if interactive::available(json_output) => {
             let node: NodeView = control.get(&["node"]).await?;
-            if node.runtime != RuntimeState::Running {
-                bail!(tr!("measure.start"));
-            }
+            require_forwarding(&node.runtime)?;
             let connected: Vec<_> = provided
                 .shared_with
                 .iter()
@@ -234,11 +243,7 @@ fn print(result: ServiceMeasurement, json_output: bool) -> Result<()> {
         (tr!("common.upload"), result.upload),
         (tr!("common.download"), result.download),
     ] {
-        let duration = if direction.duration_ms < 1000.0 {
-            milliseconds(direction.duration_ms)
-        } else {
-            format!("{:.1} s", direction.duration_ms / 1000.0)
-        };
+        let duration = elapsed(direction.duration_ms);
         writeln!(
             output,
             "{label}      {} · {} · {duration}{}{}",

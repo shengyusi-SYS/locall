@@ -1,4 +1,4 @@
-import type { Entry, LinkCheck, LinkHistory, LinkReport, LivePath, ProvidedService, ServiceConnection, Station } from './api/types';
+import type { Entry, LinkCheck, LinkHistory, LivePath, OpenPath, PathAction, ProvidedService, ServiceConnection, Station } from './api/types';
 
 export const sampleInterval = 3_000;
 
@@ -6,6 +6,7 @@ export interface ServiceLink {
   id: string;
   direction: ServiceConnection['direction'];
   name: string;
+  enabled?: boolean;
   mode?: ServiceConnection['link_mode'];
   entry?: Entry;
   connection?: ServiceConnection;
@@ -13,7 +14,8 @@ export interface ServiceLink {
 
 // Testing uses the connection to the provider even if a local port is busy.
 export function canMeasure(entry: Entry) {
-  return entry.enabled && entry.access !== 'revoked' && entry.access !== 'pairing_required';
+  return entry.enabled && entry.service_enabled !== false && entry.provider_enabled !== false
+    && entry.access !== 'revoked' && entry.access !== 'pairing_required';
 }
 
 export function preferLinkEntry(a: Entry, b: Entry) {
@@ -37,7 +39,7 @@ export function serviceLinks(peer: string, entries: Entry[], services: ProvidedS
   }
   for (const service of services) {
     if (service.shared_with.some((user) => user.peer_id === peer)) {
-      links.set('incoming/' + service.id, { id: service.id, direction: 'incoming', name: service.name, mode: service.link_mode });
+      links.set('incoming/' + service.id, { id: service.id, direction: 'incoming', name: service.name, mode: service.link_mode, enabled: service.enabled });
     }
   }
   for (const connection of connections) {
@@ -50,38 +52,45 @@ export function serviceLinks(peer: string, entries: Entry[], services: ProvidedS
   return Array.from(links.values());
 }
 
+function primaryAction({ routing, open_paths }: LinkHistory, current?: OpenPath): PathAction | undefined {
+  if (!routing) return;
+  const { mode, preference, decision_reason } = routing;
+  if (preference.pinned || preference.temporary) return { action: 'auto' };
+  if (mode !== 'auto' && open_paths.filter((path) => path.selectable).length < 2) return;
+  if (decision_reason === 'trial' && current?.selectable) return { action: 'select', path_id: current.id };
+  return { action: 'optimize' };
+}
+
 // An open QUIC path need not be eligible for this service. A TCP carrier
 // belongs to the peer, so it alone cannot establish that this path is open.
 export function pathChoices(history: LinkHistory, service?: ServiceLink) {
   const kinds: LivePath['path'][] = ['direct', 'tcp', 'relay'];
-  const mode = history.routing?.mode ?? service?.mode;
+  const mode = history.routing?.mode ?? service?.mode ?? 'auto';
   const required = mode === 'udp' ? 'direct' : mode;
-  return kinds.map((kind) => {
+  const allows = (kind: LivePath['path']) => required === 'auto' || kind === required;
+  const current = history.open_paths.find((path) => path.selected);
+  const choices = kinds.map((kind) => {
     const paths = history.open_paths.filter((p) => p.route.path === kind);
-    const selected = paths.find((p) => p.selected);
-    const excluded = required && required !== 'auto' && kind !== required;
-    const state = selected ? 'selected' : !service && kind === 'tcp' ? 'servicesOnly' : excluded ? 'excluded'
-      : paths.length ? 'available' : 'notOpen';
-    return { kind, paths, selected, state } as const;
+    const state = paths.some((p) => p.selected) ? 'selected' : !service && kind === 'tcp' ? 'servicesOnly'
+      : !allows(kind) ? 'excluded' : paths.length ? 'available' : 'notOpen';
+    return { kind, paths, state } as const;
   });
+  const carrier = service && !allows('tcp') ? undefined
+    : history.tcp_carrier === 'ready' && history.routing && choices.some((c) => c.kind === 'tcp' && c.state === 'notOpen')
+      ? 'only' : history.tcp_carrier;
+  return { choices, current, allows, carrier, primary: primaryAction(history, current) } as const;
 }
 
 const tcpSteps = [
   ['exchange_ms', 'tcpExchange'], ['sync_ms', 'tcpSync'],
-  ['connect_ms', 'tcpConnect'], ['validate_ms', 'tcpValidate'],
+  ['connect_ms', 'tcpConnect'], ['handshake_ms', 'tcpHandshake'], ['validate_ms', 'tcpValidate'],
 ] as const;
 
-export function tcpDetails(attempt: NonNullable<LinkHistory['tcp_attempt']>, carrier: LinkHistory['tcp_carrier']) {
-  const timings = tcpSteps.flatMap(([key, label]) => {
-    const ms = attempt.timings[key];
+export function tcpTimings(timings: NonNullable<LinkHistory['tcp_attempt']>['timings']) {
+  return tcpSteps.flatMap(([key, label]) => {
+    const ms = timings[key];
     return ms == null ? [] : [{ label, ms }];
   });
-  // A connected socket can still lose the race during the handshake.
-  const selected = carrier === 'ready' && attempt.stage !== 'skipped' ? attempt.ip_version : null;
-  const families = attempt.families.map((family) => ({
-    ...family, superseded: !family.error && selected != null && selected !== family.ip_version,
-  }));
-  return { timings, families };
 }
 
 export function stationGroup(kind: Station['kind']) {
@@ -133,20 +142,4 @@ export function discoveryState(check: LinkCheck['remote']) {
   if (check.failures) return 'failed';
   if (check.missing) return 'missing';
   return 'noResult';
-}
-
-export function diagnosis(check: LinkCheck, report: LinkReport) {
-  if (check.fixed_addresses.some((item) => item.state === 'identity_mismatch')) return 'fixedMismatch';
-  if (!check.directory_error) {
-    if ([check.local, check.remote].some((side) => side.enabled && discoveryState(side) !== 'found')) return 'directoryPartial';
-    return 'directoryOk';
-  }
-  if (!['CONNECT_TIMEOUT', 'PEER_UNAVAILABLE'].includes(check.directory_error.code)) return 'directoryError';
-  if (check.proxy !== 'disabled' && check.proxy !== 'reachable') return 'proxyProblem';
-  if (report.relays.length && !report.relays.some((r) => r.health === 'connected')) return 'homeProblem';
-  const remote = discoveryState(check.remote);
-  if (remote === 'empty' || remote === 'missing') return 'remoteMissing';
-  if (remote === 'failed' || remote === 'timedOut' || remote === 'noResult') return 'lookupProblem';
-  if (remote === 'disabled') return 'hintsOnly';
-  return 'dialProblem';
 }

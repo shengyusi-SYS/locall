@@ -10,10 +10,11 @@ use clap::{
     builder::{PossibleValuesParser, TypedValueParser},
 };
 use locall_core::{
-    AddressProbes, Congestion, DEFAULT_DIRECT_PORT, Egress, NetworkSetting, ServiceTransport,
-    TransportSettings, UpdateServiceTuning, UpdateSettings, UpdateTcp, UpdateTransport,
+    AddressProbes, CellularPolicy, Congestion, DEFAULT_DIRECT_PORT, Egress, NetworkSetting,
+    ReliableCongestion, ServiceTransport, TransportSettings, UpdateServiceTuning, UpdateSettings,
+    UpdateTcp, UpdateTransport,
 };
-use locall_manage::SettingsView;
+use locall_manage::{HostingState, SettingsView};
 use reqwest::Method;
 use serde_json::Value;
 
@@ -43,6 +44,8 @@ pub(crate) struct SetSettings {
     start_on_boot: Option<bool>,
     #[arg(long, help = tr!("help.egress"), conflicts_with_all = ["file", "egress_interface"], value_parser = ["system", "prefer-physical"])]
     egress: Option<String>,
+    #[arg(long, help = tr!("help.cellular"), requires = "egress", value_parser = ["fallback", "auto", "never"])]
+    cellular: Option<String>,
     #[arg(long, value_name="ID", help=tr!("help.egressInterface"), conflicts_with="file")]
     egress_interface: Option<String>,
     #[arg(long, help=tr!("help.lanDiscovery"), conflicts_with="file")]
@@ -84,6 +87,10 @@ pub(crate) struct SetSettings {
     #[arg(help = tr!("help.congestion"))]
     #[arg(long, help_heading = tr!("settings.tuning"), conflicts_with_all = ["file", "reset_transport"], value_parser = congestion_parser())]
     congestion: Option<Congestion>,
+    #[arg(long, help = tr!("help.tcpCongestion"), help_heading = tr!("settings.tuning"), conflicts_with_all = ["file", "reset_transport"], value_parser = reliable_parser())]
+    tcp_congestion: Option<ReliableCongestion>,
+    #[arg(long, help = tr!("help.relayCongestion"), help_heading = tr!("settings.tuning"), conflicts_with_all = ["file", "reset_transport"], value_parser = reliable_parser())]
+    relay_congestion: Option<ReliableCongestion>,
     #[arg(help = tr!("help.streamWindow"))]
     #[arg(long, help_heading = tr!("settings.tuning"), value_name = "MiB", conflicts_with_all = ["file", "reset_transport"], value_parser = window)]
     stream_window: Option<u32>,
@@ -118,6 +125,14 @@ fn congestion_parser() -> impl TypedValueParser<Value = Congestion> {
     })
 }
 
+fn reliable_parser() -> impl TypedValueParser<Value = ReliableCongestion> {
+    PossibleValuesParser::new(["auto", "cubic", "bbr3"]).map(|value| match value.as_str() {
+        "cubic" => ReliableCongestion::Cubic,
+        "bbr3" => ReliableCongestion::Bbr3,
+        _ => ReliableCongestion::Auto,
+    })
+}
+
 fn window(value: &str) -> Result<u32, String> {
     quantity(value, "MiB")
 }
@@ -149,6 +164,8 @@ impl SetSettings {
         let transport = if self.reset_transport {
             UpdateTransport {
                 congestion: Some(Congestion::Auto),
+                tcp_congestion: Some(ReliableCongestion::Auto),
+                relay_congestion: Some(ReliableCongestion::Auto),
                 stream_window_mib: Some(0),
                 receive_window_mib: Some(0),
                 send_window_mib: Some(0),
@@ -159,6 +176,8 @@ impl SetSettings {
         } else {
             UpdateTransport {
                 congestion: self.congestion,
+                tcp_congestion: self.tcp_congestion,
+                relay_congestion: self.relay_congestion,
                 stream_window_mib: self.stream_window,
                 receive_window_mib: self.receive_window,
                 send_window_mib: self.send_window,
@@ -178,8 +197,17 @@ impl SetSettings {
         };
         Ok(UpdateSettings {
             egress: match self.egress.as_deref() {
+                Some("system") if self.cellular.is_some() => {
+                    anyhow::bail!(tr!("network.requiresPhysical"))
+                }
                 Some("system") => Some(Egress::System),
-                Some(_) => Some(Egress::PreferPhysical),
+                Some(_) => Some(Egress::PreferPhysical {
+                    cellular: self.cellular.as_deref().map(|value| match value {
+                        "auto" => CellularPolicy::Auto,
+                        "never" => CellularPolicy::Never,
+                        _ => CellularPolicy::Fallback,
+                    }),
+                }),
                 None => self
                     .egress_interface
                     .map(|interface_id| Egress::Interface { interface_id }),
@@ -219,9 +247,12 @@ pub(crate) struct TuneService {
     #[arg(help = tr!("help.tuneDevice"))]
     #[arg(long)]
     device: Option<String>,
-    #[arg(help = tr!("help.sender"))]
-    #[arg(long,value_parser=congestion_parser())]
+    #[arg(long, help = tr!("help.congestion"), value_parser=congestion_parser())]
     congestion: Option<Congestion>,
+    #[arg(long, help = tr!("help.tcpCongestion"), value_parser = reliable_parser())]
+    tcp_congestion: Option<ReliableCongestion>,
+    #[arg(long, help = tr!("help.relayCongestion"), value_parser = reliable_parser())]
+    relay_congestion: Option<ReliableCongestion>,
     #[arg(help = tr!("help.upload"))]
     #[arg(long,value_parser=bandwidth)]
     upload: Option<u32>,
@@ -232,19 +263,35 @@ pub(crate) struct TuneService {
     #[arg(long)]
     loss_compensation: Option<bool>,
     #[arg(help = tr!("help.inherit"))]
-    #[arg(long,value_delimiter=',',value_parser=["congestion","upload","download","loss-compensation"])]
+    #[arg(long,value_delimiter=',',value_parser=["congestion","tcp-congestion","relay-congestion","upload","download","loss-compensation"])]
     inherit: Vec<String>,
     #[arg(help = tr!("help.inheritAll"))]
-    #[arg(long,conflicts_with_all=["congestion","upload","download","loss_compensation","inherit"])]
+    #[arg(long,conflicts_with_all=["congestion","tcp_congestion","relay_congestion","upload","download","loss_compensation","inherit"])]
     reset: bool,
 }
 
 impl TuneService {
+    fn patch(&self) -> UpdateServiceTuning {
+        fn field<T>(value: Option<T>, inherit: bool) -> Option<Option<T>> {
+            if inherit { Some(None) } else { value.map(Some) }
+        }
+        let inherit = |name: &str| self.reset || self.inherit.iter().any(|field| field == name);
+        UpdateServiceTuning {
+            congestion: field(self.congestion, inherit("congestion")),
+            tcp_congestion: field(self.tcp_congestion, inherit("tcp-congestion")),
+            relay_congestion: field(self.relay_congestion, inherit("relay-congestion")),
+            upload_mbps: field(self.upload, inherit("upload")),
+            download_mbps: field(self.download, inherit("download")),
+            loss_compensation: field(self.loss_compensation, inherit("loss-compensation")),
+        }
+    }
+
     pub(super) async fn execute(self, control: &Control, json_output: bool) -> Result<()> {
+        let patch = self.patch();
         let (id, peer, scope) = if let Some(device) = self.device {
             let peer = super::find_device(control, &device).await?;
             let services = super::remote_services(control, Some(&peer.peer_id), false).await?;
-            let service = super::resolve(&services, &self.service, |s| &s.id, |s| &s.name)?;
+            let service = super::selector::remote_service(&services, &self.service)?;
             let scope = tr!(
                 "settings.received",
                 service = service.name,
@@ -258,25 +305,6 @@ impl TuneService {
         };
         let path = ["services", &id, "transport"];
         let query = peer.as_deref().map(|id| ("peer_id", id));
-        let mut patch = UpdateServiceTuning {
-            congestion: self.congestion.map(Some),
-            upload_mbps: self.upload.map(Some),
-            download_mbps: self.download.map(Some),
-            loss_compensation: self.loss_compensation.map(Some),
-        };
-        let inherit = |name: &str| self.reset || self.inherit.iter().any(|field| field == name);
-        if inherit("congestion") {
-            patch.congestion = Some(None);
-        }
-        if inherit("upload") {
-            patch.upload_mbps = Some(None);
-        }
-        if inherit("download") {
-            patch.download_mbps = Some(None);
-        }
-        if inherit("loss-compensation") {
-            patch.loss_compensation = Some(None);
-        }
         let value: Value = if patch == UpdateServiceTuning::default() {
             control.query(&path, query.as_slice()).await?
         } else {
@@ -301,15 +329,30 @@ impl TuneService {
         };
         let mut output = io::stdout().lock();
         writeln!(output, "{scope}")?;
-        writeln!(
-            output,
-            "{}",
-            tr!(
-                "settings.algorithm",
-                mode = congestion_label(effective.congestion),
-                source = inherited(overrides.congestion.is_none())
-            )
-        )?;
+        for (label, mode, global) in [
+            (
+                tr!("link.udp"),
+                effective.congestion,
+                overrides.congestion.is_none(),
+            ),
+            (
+                tr!("link.tcp"),
+                effective.tcp_congestion.into(),
+                overrides.tcp_congestion.is_none(),
+            ),
+            (
+                tr!("link.relay"),
+                effective.relay_congestion.into(),
+                overrides.relay_congestion.is_none(),
+            ),
+        ] {
+            writeln!(
+                output,
+                "{label}  {}{}",
+                congestion_label(mode),
+                inherited(global)
+            )?;
+        }
         if effective.congestion == Congestion::Brutal {
             writeln!(
                 output,
@@ -338,12 +381,24 @@ fn quantity_label(value: u32, unit: &str) -> String {
 }
 
 fn describe(config: TransportSettings) -> String {
-    let mode = congestion_label(config.congestion);
+    let mode = if config.tcp_congestion == ReliableCongestion::Auto
+        && config.relay_congestion == ReliableCongestion::Auto
+    {
+        congestion_label(config.congestion).to_owned()
+    } else {
+        format!(
+            "UDP {} · TCP {} · {} {}",
+            congestion_label(config.congestion),
+            congestion_label(config.tcp_congestion.into()),
+            tr!("link.relay"),
+            congestion_label(config.relay_congestion.into())
+        )
+    };
     let mut text = if config.stream_window_mib == 0
         && config.receive_window_mib == 0
         && config.send_window_mib == 0
     {
-        mode.to_owned()
+        mode
     } else {
         tr!(
             "settings.windows",
@@ -365,27 +420,20 @@ fn describe(config: TransportSettings) -> String {
 }
 
 pub(super) async fn execute(control: &Control, command: Settings, json_output: bool) -> Result<()> {
-    let value: Value = match command {
+    let mut value: Value = match command {
         Settings::Show => control.get(&["settings"]).await?,
         Settings::Interfaces => return network::interfaces(control, json_output).await,
         Settings::Set(args) => {
             let update = args.update()?;
-            if !json_output
-                && matches!(
-                    update.egress,
-                    Some(Egress::PreferPhysical | Egress::Interface { .. })
-                )
-            {
-                let available = control.get(&["settings", "interfaces"]).await?;
-                eprintln!("{}", network::scope(&available));
-                if network::physical(update.egress.as_ref(), &available) {
-                    eprintln!("{}", tr!("network.physicalHint"));
-                }
-            }
             control.send(Method::PATCH, &["settings"], &update).await?
         }
     };
+    let hosting = control.get::<HostingState>(&["hosting"]).await;
     if json_output {
+        value["start_on_boot"] = hosting
+            .as_ref()
+            .map(|host| Value::Bool(host.enabled))
+            .unwrap_or(Value::Null);
         return show(value, true, &[], "");
     }
     let SettingsView {
@@ -393,18 +441,11 @@ pub(super) async fn execute(control: &Control, command: Settings, json_output: b
         network,
         management_pending,
     } = serde_json::from_value(value)?;
-    let startup = match control.get::<Value>(&["hosting"]).await {
-        Ok(host) if host["supported"] == true => {
-            let actual = toggle(host["enabled"] == true);
-            let saved = toggle(settings.start_on_boot);
-            if actual == saved {
-                actual.to_owned()
-            } else {
-                tr!("settings.saved", actual = actual, saved = saved)
-            }
-        }
-        Ok(host) => host["reason"]
-            .as_str()
+    let startup = match hosting {
+        Ok(host) if host.supported => toggle(host.enabled).to_owned(),
+        Ok(host) => host
+            .reason
+            .as_deref()
             .map(crate::language::message)
             .unwrap_or_else(|| tr!("settings.unsupported").into()),
         Err(_) => tr!("settings.unknown").into(),
@@ -454,6 +495,13 @@ pub(super) async fn execute(control: &Control, command: Settings, json_output: b
             }
         )
     )?;
+    if let Some(kind) = network.mobile_network {
+        writeln!(
+            output,
+            "{}",
+            tr!("network.selected", name = network::kind(kind))
+        )?;
+    }
     if settings.infrastructure_mode != "default" {
         writeln!(
             output,
@@ -481,7 +529,7 @@ pub(super) async fn execute(control: &Control, command: Settings, json_output: b
         AddressProbes::Custom { urls } => urls.join(tr!("common.separator")),
     };
     writeln!(output, "{}", tr!("settings.probes", probes = probes))?;
-    if settings.tcp.disable_port_mapping || matches!(settings.egress, Egress::Interface { .. }) {
+    if settings.tcp.disable_port_mapping || settings.egress.requires_binding() {
         writeln!(output, "{}", tr!("settings.mapping"))?;
     }
     if let Some(bind) = settings.tcp.bind {
@@ -541,4 +589,24 @@ fn toggle(enabled: bool) -> &'static str {
     } else {
         tr!("common.off")
     }
+}
+
+#[test]
+fn android_mobile_data_option_sets_the_managed_nodes_policy() {
+    use clap::Parser;
+    let cli = crate::Cli::try_parse_from(
+        "locall settings set --egress prefer-physical --cellular never".split_whitespace(),
+    )
+    .unwrap();
+    let Some(crate::Command::Manage(super::ManageCommand::Settings(Settings::Set(args)))) =
+        cli.command
+    else {
+        panic!("expected settings set")
+    };
+    assert_eq!(
+        args.update().unwrap().egress,
+        Some(Egress::PreferPhysical {
+            cellular: Some(CellularPolicy::Never)
+        })
+    );
 }

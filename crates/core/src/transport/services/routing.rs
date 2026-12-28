@@ -6,7 +6,7 @@ mod tests;
 use std::io::Cursor;
 
 use futures_util::future::join_all;
-use iroh::endpoint::{PathId, RecvStream, SendStream};
+use iroh::endpoint::{RecvStream, SendStream};
 use noq::StreamAffinity;
 use tokio::{
     io::AsyncReadExt,
@@ -20,7 +20,7 @@ use super::{
     ServiceRequest, Session, TransportRuntime, measurement, peer_error, send_control,
 };
 use crate::{
-    OpenPath, PathAction, PathProbe, PathResult, PathStrategy, ServicePaths,
+    PathAction, PathProbe, PathResult, PathStrategy,
     protocol::{self, ClientPath, Envelope, PathChoice},
 };
 
@@ -49,44 +49,13 @@ impl PathProbe {
     }
 }
 
-impl TransportRuntime {
-    pub(crate) fn active_paths(&self) -> Vec<ServicePaths> {
-        self.services
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(key, slot)| {
-                let paths = slot.live_session()?.routes();
-                Some(ServicePaths {
-                    peer_id: key.peer_id.clone(),
-                    peer_name: None,
-                    service_id: key.service_id.clone(),
-                    service_name: None,
-                    direction: key.direction,
-                    local_egress: paths.local_egress,
-                    routing: paths.routing,
-                    open_paths: paths.open_paths,
-                })
-            })
-            .collect()
-    }
-}
-
 impl Node {
     pub async fn path_action(&self, session_id: &str, action: PathAction) -> Result<PathResult> {
         let runtime = self.transport().await?;
         let _slot = runtime.check_slot()?;
         let (key, lease) = runtime
             .services
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|(key, slot)| {
-                let session = slot.live_session()?;
-                (session.routing.id == session_id).then(|| (key.clone(), session.lease()))
-            })
+            .lease_by_session(session_id)
             .ok_or_else(session_gone)?;
         let session = lease.session.clone();
         let mut probes = Vec::new();
@@ -131,8 +100,7 @@ impl Node {
                     PathAction::TryTcp4 => Some(false),
                     _ => None,
                 };
-                let id = runtime.try_tcp(self, &session, false, ipv6).await?;
-                probes.push(session.probe(self, id.to_string()).await?);
+                probes.push(runtime.test_tcp(self, &session, ipv6).await?);
                 None
             }
             PathAction::Optimize => {
@@ -145,7 +113,7 @@ impl Node {
                     })
                 } else {
                     runtime.prepare_candidates(self, &session).await;
-                    probes = session.probe_paths(self, |_| true).await?;
+                    probes = session.probe_paths(self, |_, _| true).await?;
                     session
                         .best_probe(strategy, &probes)
                         .filter(|_| {
@@ -200,18 +168,19 @@ impl Session {
     pub(super) async fn probe_paths(
         &self,
         node: &Node,
-        include: impl Fn(&OpenPath) -> bool,
+        include: impl Fn(ConnectionPath, bool) -> bool,
     ) -> Result<Vec<PathProbe>> {
         let candidates = self
-            .routes()
-            .open_paths
+            .selectable_paths()
             .into_iter()
-            .filter(|p| p.selectable && include(p));
+            .filter(|p| include(p.target.path, p.selected));
         let probes = join_all(candidates.map(|path| async move {
-            self.probe(node, path.id.clone())
+            let path_id = path.id.to_string();
+            self.probe(node, path_id.clone())
                 .await
                 .unwrap_or_else(|error| PathProbe {
-                    path_id: path.id,
+                    path_id,
+                    target: path.target,
                     rtt_ms: None,
                     error: Some(error),
                 })
@@ -225,7 +194,7 @@ impl Session {
     }
 
     pub(super) async fn probe(&self, node: &Node, path_id: String) -> Result<PathProbe> {
-        let (id, _) = self.eligible(&path_id).map_err(|err| {
+        let (id, target) = self.eligible(&path_id).map_err(|err| {
             if err.code == "PATH_UNAVAILABLE" {
                 CoreError::new("PATH_RETIRED", "Path closed before probing")
             } else {
@@ -236,9 +205,10 @@ impl Session {
             path_id: path_id.clone(),
         };
         let rtt = timeout(CONNECT_WAIT, async {
-            let (reply, mut send, mut recv, prefix) = self
-                .open_channel(node, request, StreamAffinity::Sticky(id))
+            let (mut send, mut recv) = self
+                .start_channel(node, request, StreamAffinity::Sticky(id))
                 .await?;
+            let (reply, prefix) = self.read_reply(node, &mut recv).await?;
             if !matches!(reply, Response::Ready) {
                 return Err(unavailable());
             }
@@ -251,6 +221,7 @@ impl Session {
         .map_err(|_| CoreError::new("PATH_PROBE_TIMEOUT", "Path latency probe timed out"))??;
         Ok(PathProbe {
             path_id,
+            target,
             rtt_ms: Some(rtt),
             error: None,
         })
@@ -270,8 +241,13 @@ impl Session {
 
     // Once a complete command has been sent, a missing reply leaves its outcome unknown.
     async fn send_command(&self, node: &Node, request: ServiceRequest) -> Result<PendingReply> {
-        let deadline = Instant::now() + CONNECT_WAIT;
-        let prepare = matches!(request, ServiceRequest::PrepareTcp { .. });
+        let prepare = matches!(request, ServiceRequest::PrepareTcp(_));
+        let deadline = Instant::now()
+            + if prepare {
+                tcp::PREPARE_WAIT
+            } else {
+                CONNECT_WAIT
+            };
         let expired: fn() -> CoreError = if prepare {
             tcp::signal_timeout
         } else {
@@ -284,11 +260,6 @@ impl Session {
         .await
         .map_err(|_| expired())??;
         let _ = send.finish();
-        let deadline = if prepare {
-            deadline + tcp::PREPARE_WAIT
-        } else {
-            deadline
-        };
         Ok(PendingReply {
             recv,
             deadline,
@@ -314,12 +285,6 @@ impl PendingReply {
 }
 
 impl TransportRuntime {
-    pub(super) fn connect_preferred_tcp(&self, node: &Node, session: &Session) {
-        if session.needs_tcp() {
-            self.maybe_connect_tcp(node, session.connection.remote_id(), None);
-        }
-    }
-
     // A comparison can use existing paths even if opening a backup fails.
     // The normal relay watcher already prepares required and preferred relays.
     pub(super) async fn prepare_candidates(&self, node: &Node, session: &Session) {
@@ -331,11 +296,8 @@ impl TransportRuntime {
                 if pref.strategy.consider(route.path, ConnectionPath::Tcp)
                     && !session.has_path(ConnectionPath::Tcp)
                 {
-                    if route.path == ConnectionPath::Relay {
-                        // Both peers already maintain TCP while relaying.
-                        // Compare stations without waiting for a full punch.
-                        self.connect_preferred_tcp(node, session);
-                    } else {
+                    // While relaying the client's recovery loop already seeks TCP.
+                    if route.path != ConnectionPath::Relay {
                         let _ =
                             timeout(CONNECT_WAIT, self.try_tcp(node, session, true, None)).await;
                     }
@@ -354,68 +316,6 @@ impl TransportRuntime {
                 }
             },
         );
-    }
-
-    async fn prepare_tcp(
-        &self,
-        node: &Node,
-        session: &Session,
-        automatic: bool,
-        ipv6: Option<bool>,
-    ) -> Result<PathId> {
-        if !session.link.mode.allows(ConnectionPath::Tcp) {
-            return Err(excluded());
-        }
-        let remote = session.connection.remote_id();
-        let peer = self.peers.get(&remote.to_string()).await;
-        let validation = peer.tcp.validate(ipv6, &session.tcp_validation)?;
-        session.routing.request_tcp();
-        if !automatic
-            || matches!(
-                session.routing.preference().strategy,
-                PathStrategy::Latency | PathStrategy::Bandwidth
-            )
-        {
-            session.preserve_route(ConnectionPath::Tcp);
-        }
-        if !automatic {
-            peer.tcp.retry_now();
-        }
-        self.maybe_connect_tcp(node, remote, ipv6);
-        tokio::select! {
-            _ = session.connection.closed() => Err(unavailable()),
-            result = validation.wait(session.routing.tcp_path()) => result,
-        }
-    }
-
-    pub(super) async fn try_tcp(
-        &self,
-        node: &Node,
-        session: &Session,
-        automatic: bool,
-        ipv6: Option<bool>,
-    ) -> Result<PathId> {
-        // Path validation can finish at different times on the two endpoints.
-        // Both watchers must recognize the carrier before we send a sticky probe.
-        let (id, ()) = tokio::try_join!(
-            self.prepare_tcp(node, session, automatic, ipv6),
-            session.request(node, ServiceRequest::PrepareTcp { automatic, ipv6 }),
-        )?;
-        if let Some(v6) = ipv6 {
-            let paths = session.connection.paths();
-            let path = paths.get(id).ok_or_else(unavailable)?;
-            let iroh::TransportAddr::Custom(addr) = path.remote_addr() else {
-                return Err(unavailable());
-            };
-            if self
-                .carrier
-                .path(addr)
-                .is_none_or(|p| p.peer_addr.is_ipv6() != v6)
-            {
-                return Err(super::super::tcp_link_unavailable());
-            }
-        }
-        Ok(id)
     }
 
     pub(super) async fn serve_routing(
@@ -440,10 +340,16 @@ impl TransportRuntime {
                 .accept_client_path(session, request)
                 .await
                 .map(|reply| response = reply),
-            (_, ServiceRequest::PrepareTcp { automatic, ipv6 }) => self
-                .prepare_tcp(node, session, automatic, ipv6)
-                .await
-                .map(|_| ()),
+            (_, ServiceRequest::PrepareTcp(request)) => {
+                tokio::select! {
+                    _ = send.stopped() => return,
+                    result = self.accept_tcp_request(node, session, request) => result.map(|id| {
+                        if request.plan.is_some() {
+                            response = Response::OpenedPath(id.to_string());
+                        }
+                    })
+                }
+            }
             (None, ServiceRequest::Delivery { path_id }) if !self.measurement_busy() => session
                 .delivery(&path_id)
                 .map(|sample| response = Response::Delivered(sample)),
@@ -467,8 +373,8 @@ impl TransportRuntime {
                 self.change_path(node, session, service, choice, Some(recv.id().index()))
                     .await
             }
-            (None, ServiceRequest::ApplyPath(preference)) => {
-                self.accept_selection(node, session, preference, recv.id().index())
+            (None, ServiceRequest::ApplyPath(update)) => {
+                self.accept_selection(session, update.into_preference(), recv.id().index())
                     .await
             }
             _ => Err(excluded()),

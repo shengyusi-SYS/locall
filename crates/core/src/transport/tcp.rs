@@ -1,276 +1,267 @@
+//! TCP carriers are shared by peer. A dial owns the lock only until publication.
+//! Services retain just the sockets over which they have an open QUIC path.
+mod acquire;
+mod addresses;
 mod attempt;
 mod bootstrap;
 mod candidates;
+mod direct;
 mod fixed;
+mod hints;
 mod negotiation;
 mod progress;
 mod punch;
 
 use bytes::BytesMut;
 use iroh::{
-    Endpoint, EndpointId,
-    endpoint::{Connection, RecvStream, SendStream, transports::CustomAddr},
+    Endpoint, EndpointId, TransportAddr,
+    endpoint::{Connection, PathId, RecvStream, SendStream, transports::CustomAddr},
 };
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
-    sync::{Mutex, MutexGuard, watch},
+    sync::{Mutex, oneshot, watch},
     time::Instant,
 };
 
 use super::{
     CONNECT_WAIT, TransportRuntime,
     carrier::{Origin, Port, Socket, SocketPath},
-    peers::DIRECTORY_INTERVAL,
     send_control, tcp_link_unavailable,
 };
-use crate::{Node, TcpSource, protocol::Response};
-pub(super) use attempt::signal_timeout;
+use crate::{Node, TcpAttempt, network::Network, protocol::Response};
+pub(super) use acquire::{Acquisition, Opening};
+pub(super) use attempt::{elapsed_ms, retired, signal_timeout};
 pub(super) use bootstrap::Listener;
 pub(super) use negotiation::Handshake;
-use progress::{Attempt, Progress};
+use progress::{Attempt, Progress, Round};
 
-/// A subscriber keeps the peer's carrier alive and follows route changes.
-pub(super) type TcpSubscription = watch::Receiver<Option<SocketPath>>;
-
-// A fixed dial can precede the candidate exchange, sync and socket race.
-// Only an explicit TCP preparation waits for all three and path validation.
 pub(super) const PREPARE_WAIT: std::time::Duration = CONNECT_WAIT.saturating_mul(4);
 
 #[derive(Default)]
 pub(super) struct TcpPeer {
-    attempt: Mutex<Option<Instant>>,
-    retry_requested: AtomicBool,
+    dial: Mutex<()>,
+    request: Mutex<()>,
     changed: watch::Sender<()>,
-    route: watch::Sender<Option<SocketPath>>,
+    routes: watch::Sender<Vec<Arc<Channel>>>,
     bootstrap: Mutex<()>,
     progress: watch::Sender<Option<Progress>>,
 }
 
+#[derive(Debug)]
+pub(super) struct Channel {
+    // Punches use the nonce agreed on the authenticated stream. A bootstrap
+    // uses the authenticated QUIC connection and path, never a local CustomAddr.
+    id: [u8; 16],
+    pub(super) path: SocketPath,
+    report: TcpAttempt,
+    users: watch::Sender<()>,
+    opened: Instant,
+}
+
+impl Channel {
+    fn new(id: [u8; 16], report: TcpAttempt, path: SocketPath) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            path,
+            report,
+            users: watch::Sender::default(),
+            opened: Instant::now(),
+        })
+    }
+
+    pub(super) fn hold(&self) -> watch::Receiver<()> {
+        self.users.subscribe()
+    }
+
+    fn matches(&self, ipv6: Option<bool>) -> bool {
+        ipv6.is_none_or(|v6| self.path.peer_addr.is_ipv6() == v6)
+    }
+
+    async fn unused(&self) {
+        // Leave the first client time to validate and publish its path.
+        tokio::time::sleep_until(self.opened + CONNECT_WAIT).await;
+        self.users.closed().await;
+    }
+}
+
+pub(super) struct TcpSubscription {
+    routes: watch::Receiver<Vec<Arc<Channel>>>,
+    users: Vec<watch::Receiver<()>>,
+}
+
+impl TcpSubscription {
+    pub(super) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.routes.changed().await
+    }
+
+    pub(super) fn track(&mut self, conn: &Connection) -> Vec<PathId> {
+        let paths = conn.paths();
+        let routes = self.routes.borrow_and_update();
+        let mut ids = Vec::new();
+        self.users = paths
+            .iter()
+            .filter_map(|p| {
+                let TransportAddr::Custom(remote) = p.remote_addr() else {
+                    return None;
+                };
+                let channel = routes.iter().find(|c| &c.path.remote == remote)?;
+                ids.push(p.id());
+                Some(channel.users.subscribe())
+            })
+            .collect();
+        ids
+    }
+}
+
 impl TcpPeer {
-    // An attempt can hold the lock for the lifetime of the carrier. A request
-    // arriving while it runs must outlive any delay written by that attempt.
-    pub(super) fn retry_now(&self) {
-        self.retry_requested.store(true, Ordering::Release);
+    pub(super) fn subscribe(&self) -> TcpSubscription {
+        TcpSubscription {
+            routes: self.routes.subscribe(),
+            users: Vec::new(),
+        }
     }
 
-    fn dial_slot(&self) -> Option<MutexGuard<'_, Option<Instant>>> {
-        let mut retry = self.attempt.try_lock().ok()?;
-        if self.retry_requested.swap(false, Ordering::AcqRel) {
-            *retry = None;
-        }
-        if retry.is_some_and(|at| at > Instant::now()) {
-            return None;
-        }
-        Some(retry)
-    }
-
-    async fn accept_offer(
-        &self,
-        node: &Node,
-        endpoint: &Endpoint,
-        id: EndpointId,
-    ) -> crate::Result<MutexGuard<'_, Option<Instant>>> {
-        if id >= endpoint.id() || !self.wanted() || self.active() {
-            return Err(tcp_link_unavailable());
-        }
-        node.require_paired_peer(&id.to_string()).await?;
-        // A fixed address on this side may still be resolving or dialing.
-        // Let it finish before accepting the coordinated fallback. Rejecting
-        // the offer here would discard a valid path when that address fails.
-        let slot = tokio::time::timeout(CONNECT_WAIT / 2, self.attempt.lock())
-            .await
-            .map_err(|_| tcp_link_unavailable())?;
-        if self.active() || !self.wanted() {
-            return Err(tcp_link_unavailable());
-        }
-        Ok(slot)
-    }
-
-    pub(super) fn socket_addrs(&self, remote: &CustomAddr) -> Option<(IpAddr, SocketAddr)> {
-        self.route
+    pub(super) fn retain(&self) -> TcpSubscription {
+        let mut sub = self.subscribe();
+        sub.users = self
+            .routes
             .borrow()
-            .as_ref()
-            .filter(|route| route.remote == *remote)
-            .map(|route| (route.local_addr.ip(), route.peer_addr))
+            .iter()
+            .map(|c| c.users.subscribe())
+            .collect();
+        sub
+    }
+
+    pub(super) fn socket_addrs(&self, remote: &CustomAddr) -> Option<(SocketAddr, SocketAddr)> {
+        self.routes
+            .borrow()
+            .iter()
+            .find(|c| c.path.remote == *remote)
+            .map(|c| (c.path.local_addr, c.path.peer_addr))
     }
 
     pub(super) fn active(&self) -> bool {
-        self.route.borrow().is_some()
+        !self.routes.borrow().is_empty()
     }
 
-    pub(super) fn publish(&self, route: SocketPath) {
-        // A second authenticated control connection can carry its own
-        // packets, but must not move running services off a healthy carrier.
-        self.route.send_if_modified(|current| {
-            if current.is_some() {
+    fn latest(&self, ipv6: Option<bool>) -> Option<Arc<Channel>> {
+        self.routes
+            .borrow()
+            .iter()
+            .rev()
+            .find(|c| c.matches(ipv6))
+            .cloned()
+    }
+
+    pub(super) fn publish_bootstrap(
+        &self,
+        network: &Network,
+        path: SocketPath,
+        token: [u8; 16],
+        peer: EndpointId,
+        authenticated: oneshot::Sender<(EndpointId, Arc<Channel>)>,
+    ) {
+        let channel = Channel::new(token, TcpAttempt::ready(&path, network), path);
+        let ready = channel.report.clone();
+        if self.routes.send_if_modified(|routes| {
+            if authenticated.send((peer, channel.clone())).is_err() {
                 return false;
             }
-            self.ready(&route);
-            *current = Some(route);
+            routes.push(channel);
             true
-        });
+        }) {
+            self.record_bootstrap(ready);
+        }
     }
 
-    async fn retire(&self, endpoint: &Endpoint, id: iroh::EndpointId, remote: CustomAddr) {
-        self.route.send_if_modified(|current| {
-            if current.as_ref().is_some_and(|route| route.remote == remote) {
-                self.progress.send_replace(None);
-                *current = None;
-                true
-            } else {
-                false
-            }
-        });
+    fn publish(&self, network: &Network, path: SocketPath, id: [u8; 16]) -> Arc<Channel> {
+        let report = self.complete_round(TcpAttempt::ready(&path, network), id);
+        let channel = Channel::new(id, report, path);
+        self.routes
+            .send_modify(|routes| routes.push(channel.clone()));
+        channel
+    }
+
+    async fn retire(&self, endpoint: &Endpoint, id: EndpointId, remote: CustomAddr) {
+        self.routes
+            .send_modify(|routes| routes.retain(|c| c.path.remote != remote));
         endpoint.retire_custom_path(id, remote).await;
     }
 
-    pub(super) fn subscribe(&self) -> TcpSubscription {
-        self.route.subscribe()
+    fn find(&self, id: [u8; 16], ipv6: Option<bool>) -> Option<Arc<Channel>> {
+        self.routes
+            .borrow()
+            .iter()
+            .find(|c| c.id == id && c.matches(ipv6))
+            .cloned()
     }
 
-    fn wanted(&self) -> bool {
-        self.route.receiver_count() != 0
+    pub(super) fn invalidate(&self) {
+        self.changed.send_replace(());
+        self.progress.send_replace(None);
+    }
+
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
     }
 }
 
 impl TransportRuntime {
-    pub(super) fn maybe_connect_tcp(&self, node: &Node, peer_id: EndpointId, ipv6: Option<bool>) {
-        let (node, runtime) = (node.clone(), self.clone());
+    fn run_tcp(
+        &self,
+        peer: &Arc<TcpPeer>,
+        id: EndpointId,
+        port: Port,
+        nonce: [u8; 16],
+    ) -> Arc<Channel> {
+        let channel = peer.publish(&self.network, port.path, nonce);
+        let (ch, peer, endpoint) = (channel.clone(), peer.clone(), self.endpoint.clone());
         self.spawn(async move {
-            let id = peer_id.to_string();
-            let peer = runtime.peers.get(&id).await;
-            let tcp = &peer.tcp;
-            if !tcp.wanted() || tcp.active() || tcp.dial_slot().is_none() {
-                return;
+            tokio::select! {
+                result = port.pump => if let Err(error) = result {
+                    tracing::debug!(peer = %id, %error, "TCP carrier closed");
+                },
+                _ = ch.unused() => (),
             }
-            // The answering side must stay available for an incoming offer
-            // while looking up whether it has its own way to dial.
-            let offerer = runtime.endpoint.id() < peer_id;
-            let mut addresses = tcp.changed.subscribe();
-            let Ok(fixed) = node.dial_addresses(peer_id).await else {
-                return;
-            };
-            if !offerer && fixed.is_empty() {
-                return;
-            }
-            let Some(mut attempt) = tcp.dial_slot() else {
-                return;
-            };
-            if tcp.active() || addresses.has_changed().unwrap_or(false) {
-                return;
-            }
-            let connect = async {
-                node.require_paired_peer(&id)
-                    .await
-                    .map_err(io::Error::other)?;
-                if !fixed.is_empty() {
-                    let result = runtime
-                        .try_fixed_tcp(&node, peer_id, tcp, fixed, ipv6)
-                        .await;
-                    if result.is_ok() || !offerer {
-                        return result.map(|_| None);
-                    }
-                }
-                let attempt = Attempt::begin(tcp, TcpSource::Negotiated, ipv6);
-                let connection = runtime
-                    .connection(&node, &id)
-                    .await
-                    .map_err(io::Error::other)?;
-                if tcp.active() {
-                    return Ok(None);
-                }
-                Handshake::peer(&runtime, &connection, &node, attempt)
-                    .offer()
-                    .await
-                    .map(Some)
-            };
-            let result = tokio::select! {
-                _ = addresses.changed() => return,
-                result = connect => result,
-            };
-            match result {
-                Ok(Some(port)) => {
-                    if let Err(error) = tcp.hold(&runtime.endpoint, peer_id, port).await {
-                        tracing::debug!(peer = %id, %error, "TCP carrier closed");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tcp.failed();
-                    *attempt = Some(Instant::now() + DIRECTORY_INTERVAL);
-                    tracing::debug!(peer = %id, %error, "TCP link attempt ended");
-                }
-            }
+            peer.retire(&endpoint, id, ch.path.remote.clone()).await;
         });
+        channel
     }
 
     pub(super) async fn answer_tcp(
         &self,
         node: &Node,
         connection: &Connection,
-        tcp: &TcpPeer,
-        (candidates, nonce, ipv6): (Vec<SocketAddr>, [u8; 16], Option<bool>),
+        tcp: &Arc<TcpPeer>,
+        (targets, nonce, ipv6): (crate::protocol::TcpTargets, [u8; 16], Option<bool>),
         (mut send, recv, prefix): (SendStream, RecvStream, BytesMut),
     ) {
         let id = connection.remote_id();
-        let _attempt = match tcp.accept_offer(node, &self.endpoint, id).await {
-            Ok(attempt) => attempt,
-            Err(error) => {
-                let _ = send_control(node, &mut send, Response::Error(error)).await;
-                let _ = send.finish();
-                return;
-            }
+        let admit = if id >= self.endpoint.id() || tcp.routes.receiver_count() == 0 {
+            Err(tcp_link_unavailable())
+        } else {
+            node.require_paired_peer(&id.to_string()).await.map(|_| ())
         };
-        let mut changed = tcp.changed.subscribe();
-        let attempt = Attempt::begin(tcp, TcpSource::Negotiated, ipv6);
-        let handshake = Handshake::peer(self, connection, node, attempt);
+        if let Err(error) = admit {
+            let _ = send_control(node, &mut send, Response::Error(error)).await;
+            let _ = send.finish();
+            return;
+        }
+        let mut changed = tcp.changes();
+        let round = Round::begin(tcp, nonce, ipv6).await;
+        let handshake = Handshake::peer(self, connection, node, round.attempt());
         let result = tokio::select! {
             _ = changed.changed() => return,
-            result = handshake.answer((candidates, nonce), (send, recv, prefix)) => result,
+            result = handshake.answer((targets, nonce), (send, recv, prefix)) => result,
         };
         match result {
             Ok(port) => {
-                if let Err(error) = tcp.hold(&self.endpoint, id, port).await {
-                    tracing::debug!(peer = %id, %error, "TCP carrier closed");
-                }
+                self.run_tcp(tcp, id, port, nonce);
             }
             Err(error) => {
-                tcp.failed();
+                round.failed(&error);
                 tracing::debug!(peer = %id, %error, "TCP link attempt ended");
             }
         }
     }
-}
-
-impl TcpPeer {
-    async fn hold(&self, endpoint: &Endpoint, id: EndpointId, port: Port) -> io::Result<()> {
-        let remote = port.path.remote.clone();
-        self.publish(port.path);
-        let result = tokio::select! {
-            result = port.pump => result,
-            _ = self.route.closed() => Ok(()),
-        };
-        self.retire(endpoint, id, remote).await;
-        result
-    }
-}
-
-#[test]
-fn retry_during_an_attempt_takes_precedence_over_its_failure_delay() {
-    let peer = TcpPeer::default();
-    let fail = |mut slot: MutexGuard<'_, Option<Instant>>| {
-        *slot = Some(Instant::now() + DIRECTORY_INTERVAL);
-    };
-    let attempt = peer.dial_slot().unwrap();
-    peer.retry_now();
-    assert!(peer.dial_slot().is_none());
-    fail(attempt);
-    fail(peer.dial_slot().unwrap());
-    assert!(peer.dial_slot().is_none());
-    peer.retry_now();
-    assert!(peer.dial_slot().is_some());
 }

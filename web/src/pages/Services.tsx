@@ -7,7 +7,7 @@ import { IconPencil, IconShare, IconTrash } from '@tabler/icons-react';
 import { api, read } from '../api/client';
 import { adaptersQuery, nodeQuery } from '../api/queries';
 import type { ProvidedService, Service } from '../api/types';
-import { ServicePanel } from '../components/ServicePanel';
+import { ServicePanel, ServiceSwitch } from '../components/ServicePanel';
 import { ServiceRecipients } from '../components/ServiceRecipients';
 import type { LocalService } from '../serviceCatalog';
 import { ServiceRow, ServiceSection } from '../components/ServiceRow';
@@ -67,7 +67,8 @@ export function ProvidedServices({ items, title, selected, onView }: {
       const icon = service.program && !isSharedRuntime(service.program.executable) ? icons.data?.[service.id] : undefined;
       const view = () => onView(service.id);
       return <ServiceRow key={service.id} selected={service.id === selected} summary={summary} program={Boolean(service.program)} icon={icon} onClick={view}>
-        {action === 'mapping' ? <Button variant="light" color="orange" onClick={() => setMapping(service.id)}>{t('service.confirmPort')}</Button>
+        {service.enabled === false ? <Button variant="default" onClick={view}>{t('common.details')}</Button>
+          : action === 'mapping' ? <Button variant="light" color="orange" onClick={() => setMapping(service.id)}>{t('service.confirmPort')}</Button>
           : <Button variant="default" onClick={() => setSharing(service.id)} leftSection={<IconShare size={16} />}
             aria-label={t('sharing.title', { name: service.name })}>{t('sharing.share')}</Button>}
       </ServiceRow>;
@@ -86,6 +87,7 @@ export function ServiceDetails({ service, peer, onClose }: {
   const adapters = useQuery({ ...adaptersQuery, enabled: !!service.adapter });
   const template = adapters.data?.find((item) => item.digest === service.adapter?.digest);
   const showProtocol = service.endpoints.some((item) => item.protocol === 'udp');
+  const enabled = service.enabled !== false;
   const waiting = service.endpoints.every((item) => item.state === 'waiting');
   const client = useQueryClient();
   const revoke = useConfirmation();
@@ -97,14 +99,15 @@ export function ServiceDetails({ service, peer, onClose }: {
   const addresses = <>
     {service.program && <Text className="mono" size="xs" c="dimmed" mb="xs">{service.program.executable}</Text>}
     {template && <Text size="sm" c="dimmed" mb="xs">{template.name} · {adapterVersion(template)}</Text>}
-    {waiting && <Text size="sm" c="dimmed">{t('service.waiting')}</Text>}
+    {enabled && waiting && <Text size="sm" c="dimmed">{t('service.waiting')}</Text>}
     {service.endpoints.map((item) => <Group className="endpoint-line" key={item.id} justify="space-between" gap="xs">
       {(item.name || showProtocol) && <Text size="sm">{[channelName(template?.id, item.name), showProtocol && item.protocol.toUpperCase()].filter(Boolean).join(' · ')}</Text>}
       <CopyValue value={item.web_url || item.target} />
-      {!waiting && item.state !== 'ready' && <Text size="xs" c="orange">{item.state === 'waiting' ? t('service.waiting') : t('common.pending')}</Text>}
+      {enabled && !waiting && item.state !== 'ready' && <Text size="xs" c="orange">{item.state === 'waiting' ? t('service.waiting') : t('common.pending')}</Text>}
     </Group>)}
   </>;
   return <ServicePanel title={service.name} onClose={onClose} scope={<Text c="dimmed" size="sm">{t('service.local')}</Text>}>
+    <ServiceSwitch service={service} />
     <section className="panel-surface">
       <SectionHeader title={t('service.targets')} action={<Button variant="subtle" leftSection={<IconPencil size={16} />} onClick={() => setForm('edit')}>{t('service.edit')}</Button>} />
       {targets ? <Accordion variant="filled">
@@ -113,7 +116,7 @@ export function ServiceDetails({ service, peer, onClose }: {
           <Accordion.Panel>{addresses}</Accordion.Panel>
         </Accordion.Item>
       </Accordion> : addresses}
-      {pending.length > 0 && <Button variant="light" mt="sm" onClick={() => setForm('mapping')}>{t('service.confirmPort')}</Button>}
+      {enabled && pending.length > 0 && <Button variant="light" mt="sm" onClick={() => setForm('mapping')}>{t('service.confirmPort')}</Button>}
     </section>
     <ServiceRecipients service={service} peer={peer} adapter={template?.id} />
     <section>

@@ -2,7 +2,7 @@
 
 use super::{
     Node, PairingRoute,
-    runtime::{State, drain},
+    runtime::{FlowScope, State},
 };
 use crate::{CoreError, Result, model::*};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -12,6 +12,15 @@ use sqlx::{Row, SqlitePool};
 use std::collections::HashSet;
 
 const INVITE_PREFIX: &str = "locall://invite/v2/";
+
+enum PairingUpdate {
+    Confirm,
+    Remote {
+        peer: String,
+        confirmed: bool,
+        committed: bool,
+    },
+}
 
 pub enum PairingScope {
     History,
@@ -208,53 +217,50 @@ impl Node {
     pub async fn delete_device(&self, peer_id: &str) -> Result<()> {
         let peer_id = peer_id.to_owned();
         let node = self.clone();
-        let tasks = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let mut tx = state.pool.begin().await?;
-                    sqlx::query("DELETE FROM devices WHERE peer_id=?")
-                        .bind(&peer_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("DELETE FROM grants WHERE peer_id=?")
-                        .bind(&peer_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("DELETE FROM remote_services WHERE peer_id=?")
-                        .bind(&peer_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("DELETE FROM peer_addresses WHERE peer_id=?")
-                        .bind(&peer_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query(
-                        "UPDATE pairings SET cancelled=1,route=NULL WHERE inviter_id=? OR invitee_id=?",
-                    )
-                    .bind(&peer_id)
+        self.execute_and_drain(move |state| {
+            Box::pin(async move {
+                let mut tx = state.pool.begin().await?;
+                sqlx::query("DELETE FROM devices WHERE peer_id=?")
                     .bind(&peer_id)
                     .execute(&mut *tx)
                     .await?;
-                    let entry_ids: Vec<String> =
-                        sqlx::query_scalar("DELETE FROM entries WHERE peer_id=? RETURNING id")
-                            .bind(&peer_id)
-                            .fetch_all(&mut *tx)
-                            .await?;
-                    state.commit(tx).await?;
-                    let mut tasks = state.collect_flows(Some(&peer_id), None, None);
-                    for id in entry_ids {
-                        state.stop_listener(&id, &mut tasks);
-                    }
-                    if let Some(runtime) = &state.transport {
-                        runtime.close_peer_services(&peer_id);
-                    }
-                    node.entries_changed();
-                    Ok(tasks)
-                })
+                sqlx::query("DELETE FROM grants WHERE peer_id=?")
+                    .bind(&peer_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM remote_services WHERE peer_id=?")
+                    .bind(&peer_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM peer_addresses WHERE peer_id=?")
+                    .bind(&peer_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE pairings SET cancelled=1,route=NULL WHERE inviter_id=? OR invitee_id=?",
+                )
+                .bind(&peer_id)
+                .bind(&peer_id)
+                .execute(&mut *tx)
+                .await?;
+                let entry_ids: Vec<String> =
+                    sqlx::query_scalar("DELETE FROM entries WHERE peer_id=? RETURNING id")
+                        .bind(&peer_id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                state.commit(tx).await?;
+                let mut tasks = state.stop_flows(FlowScope::Peer(&peer_id));
+                for id in entry_ids {
+                    state.stop_listener(&id, &mut tasks);
+                }
+                if let Some(runtime) = &state.transport {
+                    runtime.close_peer_services(&peer_id);
+                }
+                node.entries_changed();
+                Ok(((), tasks))
             })
-            .await?;
-        drain(tasks).await;
-        Ok(())
+        })
+        .await
     }
     pub async fn create_invitation(&self) -> Result<CreatedInvitation> {
         self.create_invitation_for(false).await
@@ -461,26 +467,9 @@ impl Node {
         self.execute(move |state| Box::pin(async move { read_pairing(state, &id).await }))
             .await
     }
+
     pub async fn confirm_pairing(&self, id: &str) -> Result<Pairing> {
-        let id = id.to_owned();
-        self.execute(move |state| {
-            Box::pin(async move {
-                let pairing = read_pairing(state, &id).await?;
-                ensure_pairing_active(&pairing)?;
-                if pairing.local_confirmed {
-                    return Ok(pairing);
-                }
-                let mut tx = state.pool.begin().await?;
-                sqlx::query("UPDATE pairings SET local_confirmed=1 WHERE id=? AND cancelled=0")
-                    .bind(&id)
-                    .execute(&mut *tx)
-                    .await?;
-                commit_pair_if_confirmed(&mut tx, &id, &state.device_id).await?;
-                state.commit(tx).await?;
-                read_pairing(state, &id).await
-            })
-        })
-        .await
+        self.update_pairing(id, PairingUpdate::Confirm).await
     }
 
     pub async fn receive_pairing_status(
@@ -490,28 +479,67 @@ impl Node {
         remote_confirmed: bool,
         remote_committed: bool,
     ) -> Result<Pairing> {
-        let (peer, id) = (peer_id.to_owned(), id.to_owned());
-        self.execute(move |state| Box::pin(async move {
-            let pairing = read_pairing(state, &id).await?;
-            ensure_pairing_active(&pairing)?;
-            if pairing.peer_id != peer {
-                return Err(CoreError::new("PAIRING_ENDED", "Verification session belongs to another device"));
-            }
-            if remote_committed && !remote_confirmed {
-                return Err(CoreError::invalid("Invalid pairing state on the other device"));
-            }
-            if (!remote_confirmed || pairing.remote_confirmed)
-                && (!remote_committed || pairing.remote_committed)
-            {
-                return Ok(pairing);
-            }
-            let mut tx = state.pool.begin().await?;
-            sqlx::query("UPDATE pairings SET remote_confirmed=MAX(remote_confirmed,?),remote_committed=MAX(remote_committed,?) WHERE id=?")
-                .bind(remote_confirmed).bind(remote_committed).bind(&id).execute(&mut *tx).await?;
-            commit_pair_if_confirmed(&mut tx, &id, &state.device_id).await?;
-            state.commit(tx).await?;
-            read_pairing(state, &id).await
-        })).await
+        self.update_pairing(
+            id,
+            PairingUpdate::Remote {
+                peer: peer_id.to_owned(),
+                confirmed: remote_confirmed,
+                committed: remote_committed,
+            },
+        )
+        .await
+    }
+
+    async fn update_pairing(&self, id: &str, update: PairingUpdate) -> Result<Pairing> {
+        let id = id.to_owned();
+        self.execute(move |state| {
+            Box::pin(async move {
+                let pairing = read_pairing(state, &id).await?;
+                ensure_pairing_active(&pairing)?;
+                let write = match update {
+                    PairingUpdate::Confirm if pairing.local_confirmed => return Ok(pairing),
+                    PairingUpdate::Confirm => sqlx::query(
+                        "UPDATE pairings SET local_confirmed=1 WHERE id=? AND cancelled=0",
+                    )
+                    .bind(&id),
+                    PairingUpdate::Remote {
+                        peer,
+                        confirmed,
+                        committed,
+                    } => {
+                        if pairing.peer_id != peer {
+                            return Err(CoreError::new(
+                                "PAIRING_ENDED",
+                                "Verification session belongs to another device",
+                            ));
+                        }
+                        if committed && !confirmed {
+                            return Err(CoreError::invalid(
+                                "Invalid pairing state on the other device",
+                            ));
+                        }
+                        if (!confirmed || pairing.remote_confirmed)
+                            && (!committed || pairing.remote_committed)
+                        {
+                            return Ok(pairing);
+                        }
+                        sqlx::query(
+                            "UPDATE pairings SET remote_confirmed=MAX(remote_confirmed,?),
+                             remote_committed=MAX(remote_committed,?) WHERE id=?",
+                        )
+                        .bind(confirmed)
+                        .bind(committed)
+                        .bind(&id)
+                    }
+                };
+                let mut tx = state.pool.begin().await?;
+                write.execute(&mut *tx).await?;
+                commit_pair_if_confirmed(&mut tx, &id, &state.device_id).await?;
+                state.commit(tx).await?;
+                read_pairing(state, &id).await
+            })
+        })
+        .await
     }
 
     pub(crate) async fn apply_pairing_reply(
@@ -635,17 +663,19 @@ fn pairing_from_row(own: &str, row: sqlx::sqlite::SqliteRow) -> Result<Pairing> 
     } else {
         PairingState::WaitingConfirmation
     };
+    let peer_id = if own == inviter {
+        invitee.clone()
+    } else {
+        inviter.clone()
+    };
+    let code = verification_code(&invitation, id, &inviter, &invitee)?;
     Ok(Pairing {
         id: id.to_owned(),
-        invitation_id: invitation.clone(),
-        inviter_id: inviter.clone(),
-        invitee_id: invitee.clone(),
-        peer_id: if own == &inviter {
-            invitee.clone()
-        } else {
-            inviter.clone()
-        },
-        code: verification_code(&invitation, id, &inviter, &invitee)?,
+        invitation_id: invitation,
+        inviter_id: inviter,
+        invitee_id: invitee,
+        peer_id,
+        code,
         peer_name: row.try_get("peer_name")?,
         expires_at,
         local_confirmed,
@@ -740,8 +770,8 @@ async fn commit_pair_if_confirmed(
     Ok(())
 }
 
-pub(super) async fn require_pair(pool: &SqlitePool, peer: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT pairing_id FROM devices WHERE peer_id=? AND mutual=1")
+pub(super) async fn require_pair(pool: &SqlitePool, peer: &str) -> Result<(String, bool)> {
+    sqlx::query_as("SELECT pairing_id, guest FROM devices WHERE peer_id=? AND mutual=1")
         .bind(peer)
         .fetch_optional(pool)
         .await?

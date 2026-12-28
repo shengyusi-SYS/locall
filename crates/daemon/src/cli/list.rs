@@ -10,19 +10,17 @@ use locall_manage::EntryView;
 use serde_json::{Value, json};
 
 mod entries;
-pub(super) use entries::saved_entries;
+pub(super) use entries::{address as entry_address, saved_entries};
 
 use super::{
     Control, ListOptions,
     connection::{connection_details, connection_status, device_summary, link_quality, rates},
-    policy_label, show,
+    policy_label,
+    selector::matches,
+    show,
     table::{refresh, table},
     unique_label,
 };
-
-fn matches(filter: Option<&str>, name: &str, id: &str) -> bool {
-    filter.is_none_or(|s| name == s || id == s || (s.len() >= 8 && id.starts_with(s)))
-}
 
 pub(super) async fn devices(control: &Control) -> Result<()> {
     let (devices, node) = tokio::try_join!(
@@ -95,9 +93,17 @@ pub(super) fn display_address(protocol: Protocol, target: &str) -> String {
 
 fn service_target(service: &Service) -> String {
     if let [ep] = service.endpoints.as_slice()
-        && ep.state == EndpointState::Ready
+        && (ep.state == EndpointState::Ready || !service.enabled)
     {
-        return display_address(ep.protocol, ep.web_url.as_ref().unwrap_or(&ep.target));
+        let address = display_address(ep.protocol, ep.web_url.as_ref().unwrap_or(&ep.target));
+        return if service.enabled {
+            address
+        } else {
+            format!("{} · {address}", tr!("entry.serviceDisabled"))
+        };
+    }
+    if !service.enabled {
+        return tr!("entry.serviceDisabled").into();
     }
     if let Some(binding) = &service.adapter {
         if service
@@ -140,13 +146,14 @@ fn service_details(service: &Service) -> Vec<String> {
         return lines;
     }
     for ep in &service.endpoints {
-        lines.push(format!(
-            "  {} · {} · {} · {}",
-            ep.name.as_deref().unwrap_or(tr!("list.port")),
-            display_address(ep.protocol, ep.web_url.as_ref().unwrap_or(&ep.target)),
-            endpoint_status(&ep.state),
-            ep.id
-        ));
+        let name = ep.name.as_deref().unwrap_or(tr!("list.port"));
+        let address = display_address(ep.protocol, ep.web_url.as_ref().unwrap_or(&ep.target));
+        let state = if service.enabled {
+            format!(" · {}", endpoint_status(&ep.state))
+        } else {
+            String::new()
+        };
+        lines.push(format!("  {name} · {address}{state} · {}", ep.id));
     }
     lines
 }
@@ -257,6 +264,9 @@ pub(super) fn remote_status(service: &RemoteService) -> String {
         .is_some_and(|at| at <= locall_core::now_ms())
     {
         return tr!("pair.expired").into();
+    }
+    if !service.enabled {
+        return tr!("entry.providerDisabled").into();
     }
     if !service.available {
         return tr!("list.unavailable").into();

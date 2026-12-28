@@ -7,7 +7,7 @@ import type { Entry, NodeView } from '../src/api/types';
 
 beforeAll(() => setLanguage('zh-CN'));
 
-const node: NodeView = { device_id: 'local', name: 'local', runtime: 'running', active_flows: 0, program_rules: true,
+const node: NodeView = { device_id: 'local', name: 'local', version: '1.0.0', runtime: 'running', active_flows: 0, program_rules: true,
   network_pending: [], service_connections: [] };
 const entry: Entry = { access: 'ready', id: 'entry', peer_id: 'peer', service_id: 'service', endpoint_id: 'endpoint',
   protocol: 'tcp', primary: true, discovered: false, listen_addr: '127.0.0.1:41001', enabled: true, status: 'listening', last_error: null };
@@ -56,6 +56,19 @@ test('service navigation survives joining or replacing a port and keeps the righ
   expect(entryClient({ ...entry, endpoint_name: 'SSH' })).toBe('ssh');
   expect(entryAddress({ ...entry, adapter_id: 'sunshine', listen_addr: '127.0.0.1:47989' })).toBe('127.0.0.1');
   expect(entryAddress({ ...entry, adapter_id: 'sunshine' })).toBe('127.0.0.1:41001');
+});
+
+test('a disabled service keeps its address and identifies who disabled it without a repair action', () => {
+  const entries: Entry[] = [
+    { ...entry, access: 'service_disabled', service_enabled: false },
+    { ...entry, service_id: 'second', access: 'provider_disabled', provider_enabled: false },
+  ];
+  const { received } = serviceCatalog({ entries, remote: [], devices: [], services: [], node, search: '' });
+  expect(received.map((item) => item.summary.status)).toEqual(['已停用', '提供方已停用']);
+  for (const item of received) {
+    expect(item.summary).toMatchObject({ address: entry.listen_addr, issue: false, active: false });
+    expect(entryPresentation(item.primary!, node)).toEqual({ usable: false });
+  }
 });
 
 test('application channels share a primary address and recover as a group', () => {

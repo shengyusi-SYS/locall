@@ -11,10 +11,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.net.Inet6Address
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import uniffi.locall_mobile.HostNetwork
 import uniffi.locall_mobile.HostNetworkKind
+import uniffi.locall_mobile.MobileHost
 
 /** Keep physical links visible even when a VPN is the app's default network. */
 internal class NodeNetworks(private val context: Context) : AutoCloseable {
@@ -32,15 +34,17 @@ internal class NodeNetworks(private val context: Context) : AutoCloseable {
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED) -> null
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> HostNetworkKind.WIFI
         caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> HostNetworkKind.ETHERNET
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> HostNetworkKind.CELLULAR
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> HostNetworkKind.CELLULAR
         else -> null
     }
 
     private val physical = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            val next = kind(caps) ?: return
+            val next = kind(caps)
             synchronized(links) {
-                if (kinds.put(network, next) != next) changes.trySend(Unit)
+                val previous = if (next == null) kinds.remove(network) else kinds.put(network, next)
+                if (previous != next) changes.trySend(Unit)
             }
         }
 
@@ -115,22 +119,28 @@ internal class NodeNetworks(private val context: Context) : AutoCloseable {
 
     private val observer = NodeHostRuntime.scope.launch {
         for (change in changes) {
-            runCatching { NodeHostRuntime.networkChanged(snapshot()) }
+            runCatching { NodeHostRuntime.networkChanged(this@NodeNetworks) }
                 .onFailure { Log.w("Locall", "Could not refresh network interfaces", it) }
         }
     }
 
-    fun snapshot(): List<HostNetwork> = synchronized(links) {
+    fun applyTo(host: MobileHost) = synchronized(links) {
         val primary = preferred?.takeIf { it in kinds } ?: bestPhysical
-        links.mapNotNull { (network, link) ->
+        val gateways = mutableMapOf<String, List<String>>()
+        val networks = links.mapNotNull { (network, link) ->
+            val device = link.interfaceName ?: return@mapNotNull null
+            gateways[device] = link.routes.mapNotNull { route ->
+                if (route.isDefaultRoute) (route.gateway as? Inet6Address)?.hostAddress?.substringBefore('%') else null
+            }
             HostNetwork(
-                device = link.interfaceName ?: return@mapNotNull null,
+                device = device,
                 handle = network.networkHandle.toULong(),
                 kind = kinds[network] ?: return@mapNotNull null,
                 dns = link.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') },
                 preferred = network == primary,
             )
         }
+        host.setNetworks(networks, gateways)
     }
 
     fun discovery(active: Boolean) {

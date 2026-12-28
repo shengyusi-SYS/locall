@@ -17,8 +17,9 @@ import { theme } from './theme';
 import { captureLaunchContext } from './session';
 
 const client = new QueryClient({ defaultOptions: {
-  queries: { staleTime: 2000, retry: 1, refetchOnWindowFocus: true },
-  mutations: { retry: false },
+  // The management API can be local even while the browser reports offline.
+  queries: { staleTime: 2000, retry: 1, networkMode: 'always', refetchOnReconnect: true },
+  mutations: { networkMode: 'always', retry: false },
 } });
 
 const root = ReactDOM.createRoot(document.getElementById('root')!);

@@ -3,7 +3,7 @@ import { Accordion, Button, Code, Group, Stack, Text } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconRefresh } from '@tabler/icons-react';
 import { Link } from 'react-router-dom';
-import { ApiError, api, errorText, read } from '../api/client';
+import { api, businessErrorText, read } from '../api/client';
 import { setForwarding } from '../api/queries';
 import type { components } from '../api/schema';
 import { capabilities } from '../capabilities';
@@ -38,7 +38,7 @@ function diagnosticIssues({ node, devices, services, entries }: Diagnostics) {
       if (disconnected.has(entry.peer_id)) continue;
       disconnected.add(entry.peer_id);
       const error = peer?.connection?.last_error;
-      issues.push({ name: device, reason: error ? errorText(new ApiError(0, error)) : reason,
+      issues.push({ name: device, reason: error ? businessErrorText(error) : reason,
         url: `/devices/${entry.peer_id}`, action: t('device.view') });
     } else {
       if (entry.adapter_id) {
@@ -58,9 +58,9 @@ function diagnosticIssues({ node, devices, services, entries }: Diagnostics) {
   for (const link of node.service_connections) {
     if (link.direction !== 'incoming' || !link.last_attempt?.error) continue;
     const service = services.find((item) => item.id === link.service_id);
-    if (!service) continue;
+    if (!service || service.enabled === false) continue;
     const name = [service.name, peers.get(link.peer_id)?.label].filter(Boolean).join(' · ');
-    const reason = t('settings.lastError', { error: errorText(new ApiError(0, link.last_attempt.error)) });
+    const reason = t('settings.lastError', { error: businessErrorText(link.last_attempt.error) });
     issues.push({ name, reason, url: `/?service=${service.id}&peer=${link.peer_id}`, action: t('settings.viewShare') });
   }
   return issues;

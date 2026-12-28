@@ -7,9 +7,10 @@ use utoipa::ToSchema;
 mod links;
 mod tuning;
 pub use links::*;
+pub(crate) use tuning::SenderProfiles;
 pub use tuning::{
-    Congestion, SendProfile, ServiceTransport, ServiceTuning, TransportSettings,
-    UpdateServiceTuning, UpdateTransport,
+    Congestion, ReliableCongestion, SendProfile, ServiceTransport, ServiceTuning,
+    TransportSettings, UpdateServiceTuning, UpdateTransport,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum RuntimeState {
     Stopped,
     Starting,
     Running,
+    Waiting,
     Stopping,
     Failed,
 }
@@ -198,6 +200,7 @@ pub struct ServiceAttempt {
 pub struct NodeView {
     pub device_id: String,
     pub name: String,
+    pub version: String,
     pub runtime: RuntimeState,
     pub active_flows: usize,
     pub program_rules: bool,
@@ -247,13 +250,18 @@ pub struct UpdateDevice {
     pub alias: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct Service {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub kind: ServiceKind,
+    #[sqlx(json(nullable))]
     pub adapter: Option<AdapterBinding>,
+    #[sqlx(json(nullable))]
     pub program: Option<ProgramSelector>,
+    #[sqlx(skip)]
     pub endpoints: Vec<ServiceEndpoint>,
     /// Revision of the editable rule, independent of grants and live program ports.
     pub rule_revision: i64,
@@ -335,8 +343,9 @@ impl ServiceLink {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum ServiceKind {
     Port,
     Service,
@@ -443,14 +452,15 @@ impl ListeningProgram {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
 pub enum EndpointState {
     Ready,
     Waiting,
     NeedsMapping,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, sqlx::FromRow)]
 pub struct ServiceEndpoint {
     pub protocol: Protocol,
     pub channel: Option<String>,
@@ -503,6 +513,8 @@ pub struct CreateService {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateService {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<ServiceRule>,
@@ -532,7 +544,7 @@ pub struct GrantRequest {
     pub target_generation: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct Grant {
     pub peer_id: String,
     pub service_id: String,
@@ -598,14 +610,19 @@ pub struct Pairing {
     pub state: PairingState,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, sqlx::FromRow)]
 pub struct RemoteService {
+    /// The provider can stop access without revoking this grant.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[sqlx(json(nullable))]
     pub adapter: Option<RemoteAdapter>,
     pub link_mode: LinkMode,
     pub parallel: Parallelism,
     pub peer_id: String,
     pub id: String,
     pub name: String,
+    #[sqlx(json)]
     pub endpoints: Vec<RemoteEndpoint>,
     pub target_generation: i64,
     pub available: bool,
@@ -623,24 +640,33 @@ pub struct RemoteEndpoint {
     pub port: u16,
     pub state: EndpointState,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
+    #[default]
     Stopped,
     Listening,
     Blocked,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct Entry {
     pub protocol: Protocol,
+    #[sqlx(skip)]
     pub discovered: bool,
     pub id: String,
     pub peer_id: String,
     pub service_id: String,
     pub endpoint_id: String,
     pub listen_addr: String,
+    /// Per-port intent survives either side disabling the service.
     pub enabled: bool,
+    #[serde(default = "default_enabled")]
+    pub service_enabled: bool,
+    #[serde(default = "default_enabled")]
+    pub provider_enabled: bool,
+    #[sqlx(skip)]
     pub status: EntryStatus,
+    #[sqlx(skip)]
     pub last_error: Option<CoreError>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -666,6 +692,8 @@ pub struct PortConflict {
     pub suggested_port: u16,
 }
 pub struct UsedService {
+    pub peer_id: String,
+    pub service_id: String,
     pub entries: Vec<Entry>,
     pub conflicts: Vec<PortConflict>,
 }
@@ -676,6 +704,9 @@ fn default_enabled() -> bool {
 pub struct UpdateEntry {
     pub port: Option<u16>,
     pub enabled: Option<bool>,
+    /// Applies to all saved entries of this service on this device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_enabled: Option<bool>,
 }
 
 /// Port used when a device address omits the port.
@@ -807,6 +838,7 @@ pub enum NetworkSetting {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct NetworkStatus {
     pub active_egress: Option<crate::Egress>,
+    pub mobile_network: Option<crate::InterfaceKind>,
     pub active_transport: Option<TransportSettings>,
     pub network_pending: Vec<NetworkSetting>,
 }

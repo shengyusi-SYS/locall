@@ -7,7 +7,7 @@
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
     },
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/api/v1/adapters": {
@@ -2371,7 +2371,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ShareOffer"
+                  "$ref": "#/components/schemas/ShareOfferView"
                 }
               }
             }
@@ -2552,6 +2552,15 @@
           "reason"
         ],
         "properties": {
+          "compared_bytes_per_second": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Receiver rate of the retained path after a completed comparison.",
+            "minimum": 0
+          },
           "id": {
             "type": "string"
           },
@@ -2626,6 +2635,14 @@
             "minimum": 0
           }
         }
+      },
+      "CellularPolicy": {
+        "type": "string",
+        "enum": [
+          "fallback",
+          "auto",
+          "never"
+        ]
       },
       "Channel": {
         "type": "object",
@@ -2941,6 +2958,8 @@
           "endpoint_id",
           "listen_addr",
           "enabled",
+          "service_enabled",
+          "provider_enabled",
           "status",
           "access"
         ],
@@ -3001,6 +3020,12 @@
           },
           "protocol": {
             "$ref": "#/components/schemas/Protocol"
+          },
+          "provider_enabled": {
+            "type": "boolean"
+          },
+          "service_enabled": {
+            "type": "boolean"
           },
           "service_id": {
             "type": "string"
@@ -3075,12 +3100,16 @@
         "required": [
           "id",
           "name",
+          "enabled",
           "kind",
           "link_mode",
           "parallel",
           "endpoints"
         ],
         "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
           "endpoints": {
             "type": "array",
             "items": {
@@ -3260,6 +3289,16 @@
               "mode"
             ],
             "properties": {
+              "cellular": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CellularPolicy"
+                  }
+                ]
+              },
               "mode": {
                 "type": "string",
                 "enum": [
@@ -3346,7 +3385,8 @@
             "type": "boolean"
           },
           "enabled": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Per-port intent survives either side disabling the service."
           },
           "endpoint_id": {
             "type": "string"
@@ -3373,6 +3413,12 @@
           "protocol": {
             "$ref": "#/components/schemas/Protocol"
           },
+          "provider_enabled": {
+            "type": "boolean"
+          },
+          "service_enabled": {
+            "type": "boolean"
+          },
           "service_id": {
             "type": "string"
           },
@@ -3386,6 +3432,8 @@
         "enum": [
           "ready",
           "paused",
+          "service_disabled",
+          "provider_disabled",
           "stopped",
           "port_in_use",
           "group_conflict",
@@ -3743,6 +3791,89 @@
           }
         }
       },
+      "Ipv6PrefixInfo": {
+        "type": "object",
+        "description": "Only a network prefix is exposed. A dial with no connected socket can\nstill have an unambiguous local prefix on the outgoing interface.",
+        "required": [
+          "network",
+          "from_socket"
+        ],
+        "properties": {
+          "from_socket": {
+            "type": "boolean"
+          },
+          "network": {
+            "type": "string"
+          },
+          "next_hop_advertises": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Unknown when no router has been observed advertising this prefix."
+          }
+        }
+      },
+      "Ipv6RouteInfo": {
+        "type": "object",
+        "description": "Current host route for one IPv6 destination. A network may expose its\ndefault routers without identifying the next hop for this destination.",
+        "required": [
+          "interface",
+          "routers"
+        ],
+        "properties": {
+          "gateway_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "interface": {
+            "type": "string"
+          },
+          "next_hop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prefix": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Ipv6PrefixInfo"
+              }
+            ]
+          },
+          "routers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ipv6RouterInfo"
+            }
+          }
+        }
+      },
+      "Ipv6RouterInfo": {
+        "type": "object",
+        "required": [
+          "address",
+          "prefixes"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "LanDiscovery": {
         "type": "object",
         "required": [
@@ -3768,9 +3899,17 @@
           "unavailable"
         ]
       },
+      "LinkChange": {
+        "type": "string",
+        "enum": [
+          "path",
+          "status"
+        ]
+      },
       "LinkCheck": {
         "type": "object",
         "required": [
+          "diagnosis",
           "fixed_addresses",
           "proxy",
           "at",
@@ -3784,6 +3923,9 @@
           "at": {
             "type": "integer",
             "format": "int64"
+          },
+          "diagnosis": {
+            "$ref": "#/components/schemas/LinkDiagnosis"
           },
           "directory_error": {
             "oneOf": [
@@ -3829,6 +3971,22 @@
           }
         }
       },
+      "LinkDiagnosis": {
+        "type": "string",
+        "enum": [
+          "responded",
+          "directory_error",
+          "fixed_mismatch",
+          "fixed_unreachable",
+          "peer_unreachable",
+          "no_discovery",
+          "lan_missing",
+          "proxy_unreachable",
+          "relay_unavailable",
+          "record_missing",
+          "lookup_failed"
+        ]
+      },
       "LinkEnd": {
         "type": "string",
         "description": "End of the previously selected path or of the connection carrying it.",
@@ -3852,6 +4010,16 @@
           "samples"
         ],
         "properties": {
+          "ipv6_route": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Ipv6RouteInfo"
+              }
+            ]
+          },
           "now": {
             "type": "integer",
             "format": "int64",
@@ -3886,7 +4054,7 @@
               },
               {
                 "$ref": "#/components/schemas/TcpAttempt",
-                "description": "Latest carrier attempt, including the requested service's own validation result.\nSelection is reported separately on open_paths."
+                "description": "Last attempt for this service, or the last device dial for device history.\nSelection is reported separately on open_paths."
               }
             ]
           },
@@ -4015,6 +4183,17 @@
             "type": "integer",
             "format": "int64"
           },
+          "change": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LinkChange",
+                "description": "A change from the preceding observation. Resolving a missing interface is not a switch."
+              }
+            ]
+          },
           "decision_reason": {
             "oneOf": [
               {
@@ -4075,6 +4254,24 @@
                 "$ref": "#/components/schemas/ServiceTrafficRate"
               }
             ]
+          },
+          "receive_gap_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Interval between service reads across a path loss. May include application idle time.",
+            "minimum": 0
+          },
+          "relay_duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Time on consecutive relay paths before leaving the relay transport.",
+            "minimum": 0
           },
           "route": {
             "oneOf": [
@@ -4535,6 +4732,7 @@
         "type": "object",
         "required": [
           "supported_modes",
+          "supports_cellular_policy",
           "scope",
           "interfaces"
         ],
@@ -4556,6 +4754,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "supports_cellular_policy": {
+            "type": "boolean"
           }
         }
       },
@@ -4595,6 +4796,16 @@
               }
             ]
           },
+          "mobile_network": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InterfaceKind"
+              }
+            ]
+          },
           "network_pending": {
             "type": "array",
             "items": {
@@ -4613,6 +4824,7 @@
             "required": [
               "device_id",
               "name",
+              "version",
               "runtime",
               "active_flows",
               "program_rules",
@@ -4656,6 +4868,9 @@
                 "items": {
                   "$ref": "#/components/schemas/ServiceConnection"
                 }
+              },
+              "version": {
+                "type": "string"
               }
             }
           }
@@ -5072,7 +5287,9 @@
           "quality",
           "trial",
           "delivery",
-          "restored"
+          "restored",
+          "inconclusive",
+          "realtime"
         ]
       },
       "PathPreference": {
@@ -5122,7 +5339,8 @@
       "PathProbe": {
         "type": "object",
         "required": [
-          "path_id"
+          "path_id",
+          "target"
         ],
         "properties": {
           "error": {
@@ -5144,6 +5362,9 @@
               "null"
             ],
             "format": "double"
+          },
+          "target": {
+            "$ref": "#/components/schemas/PathTarget"
           }
         }
       },
@@ -5482,6 +5703,15 @@
           }
         }
       },
+      "ReliableCongestion": {
+        "type": "string",
+        "description": "TCP and relay carriers use the QUIC controllers that do not need a rate target.",
+        "enum": [
+          "auto",
+          "cubic",
+          "bbr3"
+        ]
+      },
       "RemoteAdapter": {
         "type": "object",
         "description": "Only the public data needed for access goes into a peer's service directory.",
@@ -5581,6 +5811,10 @@
           "available": {
             "type": "boolean"
           },
+          "enabled": {
+            "type": "boolean",
+            "description": "The provider can stop access without revoking this grant."
+          },
           "endpoints": {
             "type": "array",
             "items": {
@@ -5621,6 +5855,7 @@
           "stopped",
           "starting",
           "running",
+          "waiting",
           "stopping",
           "failed"
         ]
@@ -5704,6 +5939,9 @@
                 "$ref": "#/components/schemas/AdapterBinding"
               }
             ]
+          },
+          "enabled": {
+            "type": "boolean"
           },
           "endpoints": {
             "type": "array",
@@ -6113,7 +6351,9 @@
           "remote_port",
           "rtt_ms",
           "sent_bytes",
-          "received_bytes"
+          "received_bytes",
+          "sent_packets",
+          "lost_packets"
         ],
         "properties": {
           "id": {
@@ -6122,6 +6362,11 @@
           "local_port": {
             "type": "integer",
             "format": "int32",
+            "minimum": 0
+          },
+          "lost_packets": {
+            "type": "integer",
+            "format": "int64",
             "minimum": 0
           },
           "received_bytes": {
@@ -6142,6 +6387,21 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "sent_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tcp": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TcpCarrierStats"
+              }
+            ]
           }
         }
       },
@@ -6394,6 +6654,26 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "relay_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ]
+          },
+          "tcp_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
             ]
           },
           "upload_mbps": {
@@ -6659,6 +6939,28 @@
           }
         }
       },
+      "ShareOfferView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ShareOffer"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ready_entry": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/EntryView"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
       "SharePreview": {
         "type": "object",
         "required": [
@@ -6912,12 +7214,25 @@
               "$ref": "#/components/schemas/TcpFamilyResult"
             }
           },
+          "inferred_port": {
+            "type": "boolean",
+            "description": "Included a public candidate assuming the NAT preserves the local TCP port."
+          },
           "ip_version": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32",
+            "minimum": 0
+          },
+          "listener_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The listener port of the winning socket, or the first one to connect before a failed handshake.",
             "minimum": 0
           },
           "local_egress": {
@@ -6929,6 +7244,20 @@
                 "$ref": "#/components/schemas/LocalEgress"
               }
             ]
+          },
+          "requested_ip_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "retried": {
+            "type": "boolean"
+          },
+          "reused": {
+            "type": "boolean"
           },
           "source": {
             "$ref": "#/components/schemas/TcpSource"
@@ -6950,6 +7279,41 @@
           "failed"
         ]
       },
+      "TcpCarrierStats": {
+        "type": "object",
+        "description": "Local counters for the entire TCP socket, including other services sharing it.",
+        "required": [
+          "queued_packets",
+          "blocked_ms",
+          "dropped_packets"
+        ],
+        "properties": {
+          "blocked_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dropped_packets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "queued_packets": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "socket": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TcpSocketStats"
+              }
+            ]
+          }
+        }
+      },
       "TcpFamilyResult": {
         "type": "object",
         "required": [
@@ -6958,6 +7322,15 @@
           "elapsed_ms"
         ],
         "properties": {
+          "bind_failures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dial_count": {
+            "type": "integer",
+            "description": "Outbound sockets, excluding failed binds and inbound connections.",
+            "minimum": 0
+          },
           "elapsed_ms": {
             "type": "number",
             "format": "double"
@@ -6977,8 +7350,17 @@
             "format": "int32",
             "minimum": 0
           },
+          "refused_count": {
+            "type": "integer",
+            "description": "Outbound sockets that returned ConnectionRefused, including mixed outcomes.",
+            "minimum": 0
+          },
           "stage": {
             "$ref": "#/components/schemas/TcpStage"
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "Another family won this round. The stage preserves the last observation."
           }
         }
       },
@@ -7002,10 +7384,54 @@
           }
         }
       },
+      "TcpSocketStats": {
+        "type": "object",
+        "required": [
+          "rtt_ms",
+          "congestion_window_bytes"
+        ],
+        "properties": {
+          "congestion_window_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "in_flight_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Estimated from outstanding segments on Linux.",
+            "minimum": 0
+          },
+          "retransmitted_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "rtt_ms": {
+            "type": "number",
+            "format": "double"
+          },
+          "unsent_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "TcpSource": {
         "type": "string",
         "enum": [
           "fixed",
+          "advertised",
           "negotiated",
           "listener"
         ]
@@ -7013,7 +7439,6 @@
       "TcpStage": {
         "type": "string",
         "enum": [
-          "skipped",
           "resolve",
           "bind",
           "dial",
@@ -7022,7 +7447,9 @@
           "connected",
           "ready",
           "validate",
-          "validated"
+          "validated",
+          "probe",
+          "probed"
         ]
       },
       "TcpTimings": {
@@ -7041,6 +7468,14 @@
               "null"
             ],
             "format": "double"
+          },
+          "handshake_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "From the first connected socket in the selected family to Locall channel readiness."
           },
           "sync_ms": {
             "type": [
@@ -7087,6 +7522,14 @@
             "default": 0,
             "minimum": 0
           },
+          "relay_congestion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ],
+            "default": "auto"
+          },
           "send_window_mib": {
             "type": "integer",
             "format": "int32",
@@ -7098,6 +7541,14 @@
             "format": "int32",
             "default": 0,
             "minimum": 0
+          },
+          "tcp_congestion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ],
+            "default": "auto"
           },
           "upload_mbps": {
             "type": "integer",
@@ -7135,12 +7586,25 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "service_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Applies to all saved entries of this service on this device."
           }
         }
       },
       "UpdateService": {
         "type": "object",
         "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expected_revocations": {
             "type": [
               "array",
@@ -7223,6 +7687,26 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "relay_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ]
+          },
+          "tcp_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
             ]
           },
           "upload_mbps": {
@@ -7409,6 +7893,16 @@
             "format": "int32",
             "minimum": 0
           },
+          "relay_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ]
+          },
           "send_window_mib": {
             "type": [
               "integer",
@@ -7424,6 +7918,16 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "tcp_congestion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReliableCongestion"
+              }
+            ]
           },
           "upload_mbps": {
             "type": [
@@ -7465,6 +7969,8 @@
       "UsedServiceView": {
         "type": "object",
         "required": [
+          "peer_id",
+          "service_id",
           "entries",
           "conflicts"
         ],
@@ -7480,6 +7986,12 @@
             "items": {
               "$ref": "#/components/schemas/EntryView"
             }
+          },
+          "peer_id": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
           }
         }
       }

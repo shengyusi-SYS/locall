@@ -10,11 +10,12 @@ mod measurements;
 mod program_icons;
 mod share_links;
 
-pub use api::openapi;
+pub use api::{UsedServiceView, openapi};
 pub use config::ManageConfig;
 pub use entries::{EntryAccess, EntryView, EntryViews};
-pub use hosting::{DesktopHost, SettingsView};
+pub use hosting::{DesktopHost, HostingState, SettingsView};
 pub use measurements::{MeasurementStarted, MeasurementStatus};
+pub use share_links::ShareOfferView;
 
 use axum::{
     Router,
@@ -91,7 +92,8 @@ pub async fn management_pool(database_path: &Path) -> Result<SqlitePool, sqlx::E
 impl Management {
     pub async fn new(node: Node, config: ManageConfig) -> Result<Self, ManageError> {
         config.validate().map_err(ManageError::Config)?;
-        let pool = management_pool(&node.database_path()).await?;
+        let database = node.database_path();
+        let pool = management_pool(&database).await?;
         let auth = Backend::new(pool.clone());
         let setup_token = if auth.administrator().await?.is_none() {
             Some(random_setup_token())
@@ -103,7 +105,7 @@ impl Management {
             .migrate()
             .await
             .map_err(|error| ManageError::Sessions(error.to_string()))?;
-        let local_token = Arc::new(load_local_token(&node.database_path())?);
+        let local_token = Arc::new(load_local_token(&database)?);
         Ok(Self {
             state: AppState {
                 node,
@@ -274,14 +276,10 @@ fn random_setup_token() -> String {
 fn load_local_token(database: &Path) -> Result<String, ManageError> {
     use std::io::Write;
     let path = database.with_file_name("local-management.token");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
+    match locall_core::store::private_write_options()
+        .create_new(true)
+        .open(&path)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(&path) {
         Ok(mut file) => {
             let token = random_setup_token();
             file.write_all(token.as_bytes())?;

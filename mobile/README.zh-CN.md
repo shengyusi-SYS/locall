@@ -45,7 +45,7 @@ bun run package ios
 
 ## 更新原生宿主
 
-- [MobileHost](../crates/mobile/src/lib.rs) 持有节点和监听临时回环端口的管理服务。`initialize` 准备管理服务，`resume` 应用已保存的转发偏好，`start` 和 `stop` 修改偏好。`HostInfo.setup_token` 是可复用的本机登录凭据，请勿记录到日志。
+- [MobileHost](../crates/mobile/src/lib.rs) 持有节点和本机管理服务。管理接口保存开机启动和转发偏好，`resume` 按最新偏好恢复转发。Android 在启动转发前提升为前台服务，通知栏的「停止」可直接关闭转发。`HostInfo.setup_token` 是可复用的本机登录凭据，请勿记录到日志。
 - 修改 UniFFI 后执行 `bun run generate bindings`。同时提交 `android/app/src/main/uniffi` 下的 Kotlin 文件和 `ios/App/App/Generated` 下的 Swift、头文件及模块映射。
 - 只同步新构建的 `web/dist/` 时，执行 `bun run --cwd mobile sync android` 或 `bun run --cwd mobile sync ios`。打包命令加 `--reuse-web` 可复用现有管理页。
 - 在仓库根目录运行 `bun run generate icons`，从 [Locall 标志](../branding/locall.svg) 生成各平台图标和启动图。[生成说明](../branding/README.md)列出了各平台使用的版本。

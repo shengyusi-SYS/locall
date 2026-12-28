@@ -30,6 +30,8 @@ pub struct EntryView {
 pub enum EntryAccess {
     Ready,
     Paused,
+    ServiceDisabled,
+    ProviderDisabled,
     Stopped,
     PortInUse,
     GroupConflict,
@@ -75,6 +77,32 @@ fn outgoing<'a>(entry: &Entry, node: &'a NodeView) -> Option<&'a ServiceConnecti
 }
 
 impl EntryView {
+    pub(crate) fn new(
+        entry: Entry,
+        snapshot: &NodeView,
+        service: Option<&RemoteService>,
+        peer_name: Option<&str>,
+    ) -> Self {
+        let adapter = service.and_then(|s| s.adapter.as_ref());
+        let matched = service.and_then(|s| matching_endpoint(&entry, s));
+        let primary = adapter.is_none() || matches!(matched, Some((0, _)));
+        let endpoint = matched.map(|(_, ep)| ep);
+        let target_state = endpoint.map(|ep| ep.state.clone());
+        Self {
+            adapter_id: adapter.map(|a| a.id.clone()),
+            primary,
+            access: access(&entry, snapshot, service, target_state.as_ref()),
+            endpoint_name: endpoint.and_then(|endpoint| endpoint.name.clone()),
+            target_state,
+            service_name: service.map(|service| service.name.clone()),
+            link_mode: service.map(|s| s.link_mode),
+            parallel: service.map(|s| s.parallel),
+            peer_name: peer_name.map(str::to_owned),
+            web_url: endpoint.and_then(|ep| web_url(&entry.listen_addr, ep.web_url.as_deref()?)),
+            entry,
+        }
+    }
+
     pub fn connection<'a>(&self, node: &'a NodeView) -> Option<&'a ServiceConnection> {
         outgoing(&self.entry, node)
     }
@@ -107,6 +135,12 @@ fn access(
     target: Option<&EndpointState>,
 ) -> EntryAccess {
     use EntryAccess::*;
+    if !entry.service_enabled {
+        return ServiceDisabled;
+    }
+    if !entry.provider_enabled {
+        return ProviderDisabled;
+    }
     if !entry.enabled {
         return Paused;
     }
@@ -249,27 +283,8 @@ async fn join_entries(
             let service = services
                 .get(&(entry.peer_id.as_str(), entry.service_id.as_str()))
                 .copied();
-            let adapter = service.and_then(|s| s.adapter.as_ref());
-            let matched = service.and_then(|s| matching_endpoint(&entry, s));
-            let primary = adapter.is_none() || matches!(matched, Some((0, _)));
-            let endpoint = matched.map(|(_, ep)| ep);
-            let target_state = endpoint.map(|ep| ep.state.clone());
-            EntryView {
-                adapter_id: adapter.map(|a| a.id.clone()),
-                primary,
-                access: access(&entry, snapshot, service, target_state.as_ref()),
-                endpoint_name: endpoint.and_then(|endpoint| endpoint.name.clone()),
-                target_state,
-                service_name: service.map(|service| service.name.clone()),
-                link_mode: service.map(|s| s.link_mode),
-                parallel: service.map(|s| s.parallel),
-                peer_name: peers
-                    .get(entry.peer_id.as_str())
-                    .map(|name| (*name).to_owned()),
-                web_url: endpoint
-                    .and_then(|ep| web_url(&entry.listen_addr, ep.web_url.as_deref()?)),
-                entry,
-            }
+            let peer = peers.get(entry.peer_id.as_str()).copied();
+            EntryView::new(entry, snapshot, service, peer)
         })
         .collect())
 }

@@ -2961,7 +2961,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=b69db9980429b984de084f05939da18210121bea#b69db9980429b984de084f05939da18210121bea"
+source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=a3d2775adfe6ad3325ce1d0c8c11da92113481b0#a3d2775adfe6ad3325ce1d0c8c11da92113481b0"
 dependencies = [
  "backon",
  "blake3",
@@ -3011,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=b69db9980429b984de084f05939da18210121bea#b69db9980429b984de084f05939da18210121bea"
+source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=a3d2775adfe6ad3325ce1d0c8c11da92113481b0#a3d2775adfe6ad3325ce1d0c8c11da92113481b0"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -3030,7 +3030,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=b69db9980429b984de084f05939da18210121bea#b69db9980429b984de084f05939da18210121bea"
+source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=a3d2775adfe6ad3325ce1d0c8c11da92113481b0#a3d2775adfe6ad3325ce1d0c8c11da92113481b0"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3079,7 +3079,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=b69db9980429b984de084f05939da18210121bea#b69db9980429b984de084f05939da18210121bea"
+source = "git+https://github.com/shengyusi-SYS/iroh.git?rev=a3d2775adfe6ad3325ce1d0c8c11da92113481b0#a3d2775adfe6ad3325ce1d0c8c11da92113481b0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3397,7 +3397,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "locall-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-dnssd",
  "backon",
@@ -3409,8 +3409,11 @@ dependencies = [
  "hickory-resolver",
  "if-addrs",
  "iroh",
+ "libc",
+ "linux-raw-sys 0.12.1",
  "listeners",
  "mdns-sd",
+ "moka",
  "n0-error",
  "n0-watcher",
  "netdev",
@@ -3421,6 +3424,7 @@ dependencies = [
  "postcard",
  "rand 0.9.5",
  "reqwest",
+ "routex",
  "rquickjs",
  "serde",
  "serde_json",
@@ -3437,11 +3441,12 @@ dependencies = [
  "uuid",
  "whoami",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
 name = "locall-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3475,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "locall-launch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sys-locale",
  "windows-sys 0.61.2",
@@ -3484,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "locall-manage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3524,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "locall-mobile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -3752,10 +3757,13 @@ version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
 dependencies = [
+ "async-lock",
  "crossbeam-channel",
  "crossbeam-epoch",
  "crossbeam-utils",
  "equivalent",
+ "event-listener",
+ "futures-util",
  "parking_lot",
  "portable-atomic",
  "smallvec",
@@ -3909,8 +3917,8 @@ dependencies = [
  "libc",
  "mac-addr",
  "ndk-context",
- "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-core 0.9.0",
+ "netlink-packet-route 0.33.0",
  "netlink-sys",
  "objc2-core-foundation",
  "objc2-system-configuration",
@@ -3921,9 +3929,30 @@ dependencies = [
 
 [[package]]
 name = "netlink-packet-core"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b897d7bd4f0af82e68d40d0344cf37e97f9c97ddf74a098de3e4da05e96ca395"
+dependencies = [
+ "paste",
+]
+
+[[package]]
+name = "netlink-packet-core"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
+
+[[package]]
+name = "netlink-packet-route"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be8919612f6028ab4eacbbfe1234a9a43e3722c6e0915e7ff519066991905092"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "netlink-packet-core 0.8.2",
+]
 
 [[package]]
 name = "netlink-packet-route"
@@ -3934,7 +3963,7 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "log",
- "netlink-packet-core",
+ "netlink-packet-core 0.9.0",
  "zerocopy",
 ]
 
@@ -3948,7 +3977,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "netlink-packet-core",
+ "netlink-packet-core 0.9.0",
  "netlink-sys",
  "thiserror 2.0.21",
 ]
@@ -3984,8 +4013,8 @@ dependencies = [
  "n0-future",
  "n0-watcher",
  "netdev",
- "netlink-packet-core",
- "netlink-packet-route",
+ "netlink-packet-core 0.9.0",
+ "netlink-packet-route 0.33.0",
  "netlink-proto",
  "netlink-sys",
  "noq-udp",
@@ -4037,7 +4066,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a#a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=fcf47418b3e9909a2ff38c635c32427c174c9fc4#fcf47418b3e9909a2ff38c635c32427c174c9fc4"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4058,7 +4087,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a#a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=fcf47418b3e9909a2ff38c635c32427c174c9fc4#fcf47418b3e9909a2ff38c635c32427c174c9fc4"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -4085,7 +4114,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.7.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a#a4b80b3c4ac87012d8f0f6ee5b2227602238ab6a"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=fcf47418b3e9909a2ff38c635c32427c174c9fc4#fcf47418b3e9909a2ff38c635c32427c174c9fc4"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -4698,6 +4727,12 @@ dependencies = [
  "rand_core 0.6.4",
  "subtle",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pastey"
@@ -5396,6 +5431,18 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
+]
+
+[[package]]
+name = "routex"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "539419c8327408b0e99a17c03d302b56ef1fc51069ec4cc67e48bb4ee91fc03c"
+dependencies = [
+ "libc",
+ "netlink-packet-core 0.8.2",
+ "netlink-packet-route 0.30.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

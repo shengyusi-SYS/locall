@@ -1,13 +1,16 @@
 //! Share links use the ordinary authenticated control connection. Only an
 //! explicit claim registers a contact, then the normal directory drives entry creation.
-use super::{CONNECT_WAIT, Hint, pairing};
+use super::{
+    Hint,
+    control::{device_request, incompatible},
+    pairing,
+};
 use crate::{
     CoreError, EntryPort, Node, Result, ShareOffer, UseService, UsedService, decode_share_link,
     node::valid_device_name,
     protocol::{Envelope, Request, Response},
 };
 use iroh::endpoint::Connection;
-use tokio::time::timeout;
 
 impl Node {
     async fn share_request(
@@ -33,7 +36,7 @@ impl Node {
                 token: link.token,
             }
         };
-        timeout(CONNECT_WAIT, async {
+        device_request(async {
             let connection = runtime
                 .connection_via(self, &peer, Some(Hint::Invitation(&link.endpoint)))
                 .await?;
@@ -41,7 +44,6 @@ impl Node {
             Ok((connection, reply))
         })
         .await
-        .map_err(|_| CoreError::new("CONNECT_TIMEOUT", "Device request timed out"))?
     }
 
     pub async fn preview_share_link(&self, text: &str) -> Result<ShareOffer> {
@@ -51,10 +53,7 @@ impl Node {
             already_authorized,
         } = reply.message
         else {
-            return Err(CoreError::new(
-                "VERSION_UNSUPPORTED",
-                "Incompatible device protocol",
-            ));
+            return Err(incompatible());
         };
         service.peer_id = connection.remote_id().to_string();
         Ok(ShareOffer {
@@ -71,10 +70,7 @@ impl Node {
             address,
         } = reply.message
         else {
-            return Err(CoreError::new(
-                "VERSION_UNSUPPORTED",
-                "Incompatible device protocol",
-            ));
+            return Err(incompatible());
         };
         self.remember_provider(pairing::route(&connection, address, &reply.node_name)?)
             .await?;

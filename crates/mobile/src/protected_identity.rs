@@ -41,7 +41,7 @@ pub fn load(directory: &Path) -> Result<Option<[u8; 32]>, HostError> {
     match entry.get_secret() {
         Ok(bytes) => Ok(Some(bytes.try_into().map_err(|_| unavailable())?)),
         Err(keyring_core::Error::NoEntry) => {
-            if directory.join("locall.sqlite3").exists() {
+            if locall_core::store::database_path(directory).exists() {
                 return Err(unavailable());
             }
             let key: [u8; 32] = rand::random();

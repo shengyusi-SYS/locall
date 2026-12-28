@@ -72,6 +72,35 @@ async fn pair(a: &Node, b: &Node) -> String {
 }
 
 #[tokio::test]
+async fn late_pairing_updates_preserve_completion_and_still_check_the_sender() {
+    let (_da, a) = node().await;
+    let (_db, b) = node().await;
+    let id = pair(&a, &b).await;
+    let peer = b.device_id();
+
+    let late = a
+        .receive_pairing_status(&peer, &id, true, false)
+        .await
+        .unwrap();
+    assert_eq!(late.state, PairingState::Completed);
+    assert_eq!(
+        a.confirm_pairing(&id).await.unwrap().state,
+        PairingState::Completed
+    );
+    let other = a
+        .receive_pairing_status(&a.device_id(), &id, true, true)
+        .await
+        .unwrap_err();
+    assert_eq!(other.code, "PAIRING_ENDED");
+    let invalid = a
+        .receive_pairing_status(&peer, &id, false, true)
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, "INVALID_ARGUMENT");
+    assert_eq!(a.devices().await.unwrap()[0].pairing_id, id);
+}
+
+#[tokio::test]
 async fn invitation_has_one_authenticated_claimant_even_when_claims_race() {
     let (_directory, a) = node().await;
     assert_eq!(
@@ -167,6 +196,15 @@ async fn revoke_cancels_old_flow_and_pending_admission_without_affecting_other_s
     a.set_grant(&second.id, &b.device_id(), selected(&second))
         .await
         .unwrap();
+    let provided = a.provided_services().await.unwrap();
+    assert_eq!(provided[0].service.endpoints, first.endpoints);
+    assert_eq!(provided[1].service.endpoints, second.endpoints);
+    let published = a.services_for_peer(&b.device_id()).await.unwrap();
+    assert_eq!(published.len(), 2);
+    for service in [&first, &second] {
+        let shared = published.iter().find(|s| s.id == service.id).unwrap();
+        assert_eq!(shared.endpoints[0].id, service.endpoints[0].id);
+    }
     // This isolates the public authorization seam; no transport readiness is claimed.
     a.set_runtime_state(RuntimeState::Running, None)
         .await
@@ -559,4 +597,13 @@ async fn existing_port_rules_keep_their_grants_and_saved_addresses_after_upgrade
         upgraded.remote_services().await.unwrap()[0].endpoints[0].port,
         9000
     );
+
+    upgraded.delete_service(&service.id).await.unwrap();
+    assert!(upgraded.grants(&service.id).await.unwrap().is_empty());
+    let db = store::open(&path).await.unwrap();
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM service_endpoints")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
 }

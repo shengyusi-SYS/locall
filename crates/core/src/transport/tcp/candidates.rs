@@ -8,11 +8,7 @@ use std::{
 
 use futures_util::{
     StreamExt,
-    stream::{self, BoxStream},
-};
-use iroh::{
-    TransportAddr,
-    endpoint::{Connection, LocalTransportAddr, Path},
+    stream::{self, BoxStream, SelectAll},
 };
 use netwatch::interfaces::HomeRouter;
 use tokio::{
@@ -22,12 +18,20 @@ use tokio::{
 };
 
 use super::{
-    Attempt, TransportRuntime,
-    punch::{Candidate, TcpPunch},
+    Attempt, Origin,
+    addresses::{MAX_ADDRESSES, diverse, in_scope, lan, punch_sources},
+    direct::Direct,
+    hints::DirectHint,
+    punch::TcpPunch,
 };
-use crate::{TcpSettings, TcpStage, network::Network, node::is_unicast};
+use crate::{
+    TcpSettings, TcpStage,
+    network::Network,
+    node::is_unicast,
+    protocol::{TcpHints, TcpTargets},
+};
 
-const MAX_ADDRESSES: usize = 8;
+pub(super) type Candidate = (TcpStream, Origin);
 
 // The lease also owns cleanup if sync, dialing or peer confirmation is cancelled.
 pub(super) struct Mapping(portmapper::Client);
@@ -38,74 +42,38 @@ impl Drop for Mapping {
     }
 }
 
-pub(super) struct Candidates {
+pub(super) struct Candidates<'a> {
+    direct: Option<Direct<'a>>,
     sockets: Vec<TcpPunch>,
-    addresses: Vec<SocketAddr>,
-    hints: Vec<UdpHint>,
+    bind_failed: bool,
+    hints: Vec<DirectHint>,
     bind: Option<SocketAddr>,
     mapping: Option<Mapping>,
 }
 
-// Deliberately discard both UDP ports. Only an advertised TCP address can
-// supply a port; an existing service may have a better exit than control.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct UdpHint {
-    local: IpAddr,
-    peer: IpAddr,
-}
-
-impl UdpHint {
-    fn from_path(runtime: &TransportRuntime, path: Path<'_>) -> Option<Self> {
-        let (local, peer) = match (path.local_addr(), path.remote_addr()) {
-            (LocalTransportAddr::Ip(ip), TransportAddr::Ip(remote)) => (
-                ip.or_else(|| runtime.network.route_source(*remote).ok())?,
-                remote.ip(),
-            ),
-            (_, TransportAddr::Custom(remote)) => {
-                let route = runtime.carrier.path(remote)?;
-                (route.local_addr.ip(), route.peer_addr.ip())
-            }
-            _ => return None,
-        };
-        (local.is_ipv4() == peer.is_ipv4()).then_some(Self { local, peer })
-    }
-
-    fn current(runtime: &TransportRuntime, conn: &Connection, ips: &[IpAddr]) -> Vec<Self> {
-        let mut hints = Vec::new();
-        let mut observe = |path: Path<'_>| {
-            if let Some(hint) = Self::from_path(runtime, path)
-                && ips.contains(&hint.local)
-                && !hints.contains(&hint)
-            {
-                hints.push(hint);
-            }
-        };
-        for (service, id) in runtime.services.udp_routes(conn.remote_id()) {
-            if let Some(path) = service.paths().get(id) {
-                observe(path);
-            }
-        }
-        for path in conn.paths().iter() {
-            if matches!(path.remote_addr(), TransportAddr::Ip(_)) {
-                observe(path);
-            }
-        }
-        hints
-    }
-}
-
-fn prioritize(hints: &[UdpHint], remote: &mut Vec<SocketAddr>) {
-    // Try a port-preserving NAT only if the advertised private TCP port
-    // is unambiguous. Keep advertised mappings as independent candidates.
+// Correlate an observed public peer IP only with the TCP socket on its
+// verified exit. With a single private candidate there is no ambiguity.
+fn prioritize(
+    hints: &[DirectHint],
+    remote: &mut Vec<SocketAddr>,
+    exit: Option<SocketAddr>,
+) -> bool {
     let mut private = remote
         .iter()
-        .filter(|a| a.is_ipv4() && lan(a.ip()) && !a.ip().is_loopback());
-    if let (Some(addr), None) = (private.next(), private.next()) {
-        let port = addr.port();
+        .filter(|addr| addr.is_ipv4() && lan(addr.ip()) && !addr.ip().is_loopback());
+    let port = match (private.next(), private.next()) {
+        (Some(addr), None) => Some(addr.port()),
+        _ => exit
+            .filter(|addr| addr.is_ipv4() && lan(addr.ip()) && remote.contains(addr))
+            .map(|a| a.port()),
+    };
+    let mut inferred = false;
+    if let Some(port) = port {
         for hint in hints {
             if hint.peer.is_ipv4() && !lan(hint.peer) && !remote.iter().any(|a| a.ip() == hint.peer)
             {
                 remote.push(SocketAddr::new(hint.peer, port));
+                inferred = true;
             }
         }
     }
@@ -115,30 +83,32 @@ fn prioritize(hints: &[UdpHint], remote: &mut Vec<SocketAddr>) {
             .position(|h| h.peer == addr.ip())
             .unwrap_or(hints.len())
     });
+    inferred
 }
 
-fn lan(ip: IpAddr) -> bool {
-    ip.is_loopback()
-        || match ip {
-            IpAddr::V4(v) => v.is_private() || v.is_link_local(),
-            IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
-        }
-}
-
-impl Candidates {
+impl<'a> Candidates<'a> {
     pub async fn gather(
-        settings: TcpSettings,
-        runtime: &TransportRuntime,
-        conn: &Connection,
+        mut settings: TcpSettings,
+        network: &Network,
+        observed: impl Iterator<Item = IpAddr>,
+        mut hints: Vec<DirectHint>,
         attempt: Attempt<'_>,
-    ) -> io::Result<Self> {
-        let network = &runtime.network;
+        direct: Option<Direct<'a>>,
+    ) -> io::Result<(TcpTargets, Self)> {
         let ipv6 = attempt.ipv6;
+        // A saved hint belongs to its original network. While using a
+        // different mobile network, gather candidates on that network.
+        if settings
+            .bind
+            .is_some_and(|addr| !network.accepts_source(addr.ip()))
+        {
+            settings.bind = None;
+            settings.candidate = None;
+        }
         let mut ips = network.ips();
         ips.retain(|ip| ipv6.is_none_or(|v6| ip.is_ipv6() == v6));
-        let hints = UdpHint::current(runtime, conn, &ips);
-        let mut local: Vec<_> = hints.iter().map(|h| h.local).collect();
-        let nearby = hints.first().is_some_and(|hint| lan(hint.peer));
+        hints.retain(|h| ips.contains(&h.local));
+        let nearby = hints.first().is_some_and(|hint| hint.nearby);
         // portmapper uses the system gateway. Keep network-specific
         // mappings and observed IPs on their original exit.
         let gateway_ip = if !nearby && settings.candidate.is_none() && ipv6 != Some(true) {
@@ -150,47 +120,19 @@ impl Candidates {
             None
         };
         let single_v4 = ips.iter().filter(|ip| ip.is_ipv4()).count() == 1;
-        local.extend(gateway_ip);
-        local.extend(ips);
-        let mut sockets = Vec::new();
+        let local = diverse(
+            hints.iter().map(|h| h.local).chain(gateway_ip).chain(ips),
+            |ip| ip,
+        );
         attempt.stage(TcpStage::Bind);
-        if let Some(bind) = settings.bind {
-            if ipv6.is_some_and(|v6| bind.is_ipv6() != v6) {
-                attempt.stage(TcpStage::Resolve);
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
-            sockets.push(TcpPunch::bind(network, bind)?);
-        } else {
-            let mut bind_error = None;
-            for ip in local {
-                let addr = SocketAddr::new(ip, 0);
-                if !is_unicast(addr) || sockets.iter().any(|s| s.local_addr().ip() == ip) {
-                    continue;
-                }
-                match TcpPunch::bind(network, addr) {
-                    Ok(socket) => sockets.push(socket),
-                    Err(error) => bind_error = Some(error),
-                }
-                if sockets.len() == MAX_ADDRESSES {
-                    break;
-                }
-            }
-            if sockets.is_empty()
-                && let Some(error) = bind_error
-            {
-                return Err(error);
-            }
-        }
-        if sockets.is_empty() {
-            attempt.stage(TcpStage::Resolve);
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "no usable local TCP interface",
-            ));
-        }
+        let (sockets, bind_failed) = match TcpPunch::gather(network, local, settings.bind, ipv6) {
+            Ok(sockets) => (sockets, false),
+            Err(stage) if direct.is_some() => (Vec::new(), stage == TcpStage::Bind),
+            Err(stage) => return Err(io::Error::other(stage.failure())),
+        };
         let mut addresses: Vec<_> = settings
             .candidate
-            .filter(|a| ipv6.is_none_or(|v6| a.is_ipv6() == v6))
+            .filter(|a| !sockets.is_empty() && ipv6.is_none_or(|v6| a.is_ipv6() == v6))
             .into_iter()
             .collect();
         let mut mapping = None;
@@ -208,15 +150,10 @@ impl Candidates {
                 mapping = Some(client);
             }
             // An observed IP can also work with port-preserving NAT. Never copy a UDP port.
-            for observed in runtime
-                .endpoint
-                .addr()
-                .ip_addrs()
-                .filter(|addr| single_v4 && addr.is_ipv4() && !lan(addr.ip()))
-            {
-                let addr = SocketAddr::new(observed.ip(), port);
-                if !addresses.contains(&addr) {
-                    addresses.push(addr);
+            for ip in observed.filter(|ip| single_v4 && ip.is_ipv4() && !lan(*ip)) {
+                if gateway_ip != Some(ip) && !addresses.iter().any(|addr| addr.ip() == ip) {
+                    addresses.push(SocketAddr::new(ip, port));
+                    attempt.inferred_port();
                 }
             }
         }
@@ -225,117 +162,146 @@ impl Candidates {
                 addresses.push(socket.local_addr());
             }
         }
+        let targets = TcpTargets {
+            candidates: addresses,
+            hints: direct.as_ref().map(|direct| {
+                let mut exits = sockets.iter().map(TcpPunch::local_addr).filter(|addr| {
+                    addr.is_ipv4() && hints.iter().any(|h| h.local == addr.ip() && !lan(h.peer))
+                });
+                let exit_v4 = exits.next().filter(|_| exits.next().is_none());
+                TcpHints {
+                    listeners: direct.listeners(&hints),
+                    exit_v4,
+                    bind_failed,
+                }
+            }),
+        };
         attempt.stage(TcpStage::Handshake);
-        Ok(Self {
-            sockets,
-            addresses,
-            hints,
-            mapping,
-            bind: settings.bind,
-        })
-    }
-
-    pub fn take_addresses(&mut self) -> Vec<SocketAddr> {
-        std::mem::take(&mut self.addresses)
+        Ok((
+            targets,
+            Self {
+                direct,
+                sockets,
+                bind_failed,
+                hints,
+                mapping,
+                bind: settings.bind,
+            },
+        ))
     }
 
     // Prepare listeners and routes before the sync signal so the first poll
     // starts the dials without further interface lookups or socket creation.
-    pub fn prepare(
-        self,
+    pub async fn prepare(
+        mut self,
         network: &Network,
-        mut remote: Vec<SocketAddr>,
-        attempt: Attempt<'_>,
-    ) -> io::Result<Prepared> {
+        targets: TcpTargets,
+        attempt: Attempt<'a>,
+    ) -> io::Result<Prepared<'a>> {
+        let TcpTargets {
+            candidates: mut remote,
+            hints,
+        } = targets;
+        let offered = hints.unwrap_or_default();
         remote.retain(|addr| {
             is_unicast(*addr)
                 && addr.port() != 0
                 && attempt.ipv6.is_none_or(|v6| addr.is_ipv6() == v6)
         });
-        remote.truncate(MAX_ADDRESSES + 2);
-        if remote.is_empty() {
-            attempt.stage(TcpStage::Resolve);
-            return Err(io::ErrorKind::AddrNotAvailable.into());
+        if prioritize(&self.hints, &mut remote, offered.exit_v4) {
+            attempt.inferred_port();
         }
-        prioritize(&self.hints, &mut remote);
-        let targets = remote
-            .into_iter()
-            .filter_map(|addr| {
-                let source = match self.bind {
-                    Some(bind) if bind.is_ipv4() == addr.is_ipv4() => bind.ip(),
-                    Some(_) => return None,
-                    None => self
-                        .hints
-                        .iter()
-                        .find(|h| {
-                            h.peer == addr.ip()
-                                && self.sockets.iter().any(|s| s.local_addr().ip() == h.local)
-                        })
-                        .map(|h| h.local)
-                        .or_else(|| network.route_source(addr).ok())?,
-                };
-                Some((source, addr))
-            })
-            .collect::<Vec<_>>();
-        let mut listeners = Vec::new();
-        let sockets = stream::select_all(self.sockets.into_iter().map(|socket| {
-            let ipv6 = socket.local_addr().is_ipv6();
-            let (dials, streams) = socket.streams(network, &targets);
-            listeners.push((ipv6, dials));
-            streams
+        remote = diverse(remote, |a| a.ip());
+        remote.truncate(MAX_ADDRESSES + 2);
+        // Keep reverse opens even if local routing cannot select a source.
+        // Without a peer socket of this family no punch can succeed either way.
+        self.sockets.retain(|s| {
+            remote
+                .iter()
+                .any(|r| r.is_ipv6() == s.local_addr().is_ipv6())
+        });
+        let mut targets = Vec::new();
+        for addr in remote {
+            let mut local = match self.bind {
+                Some(bind) if bind.is_ipv4() == addr.is_ipv4() => vec![bind.ip()],
+                Some(_) => continue,
+                None => punch_sources(network, &self.hints, addr),
+            };
+            local.retain(|ip| self.sockets.iter().any(|s| s.local_addr().ip() == *ip));
+            if !local.is_empty() {
+                attempt.target(addr);
+                targets.push((local, addr, in_scope(network, &self.hints, addr)));
+            }
+        }
+        let mut sockets = stream::select_all(self.sockets.into_iter().map(|socket| {
+            let local = socket.local_addr().ip();
+            let remotes = targets
+                .iter()
+                .filter(|(sources, ..)| sources.contains(&local))
+                .map(|&(_, addr, reachable)| (addr, reachable));
+            socket.streams(network, remotes, attempt)
         }));
+        if let Some(direct) = self.direct
+            && let Some(stream) = direct
+                .streams(offered.listeners, self.hints, attempt, !sockets.is_empty())
+                .await
+        {
+            sockets.push(stream);
+        }
+        if sockets.is_empty() {
+            let stage = if offered.bind_failed || self.bind_failed {
+                TcpStage::Bind
+            } else {
+                TcpStage::Resolve
+            };
+            return Err(io::Error::other(stage.failure()));
+        }
         Ok(Prepared {
-            sockets: sockets.boxed(),
-            listeners,
+            sockets,
             mapping: self.mapping,
         })
     }
 }
 
-pub(super) struct Prepared {
-    sockets: BoxStream<'static, Candidate>,
-    listeners: Vec<(bool, usize)>,
+pub(super) struct Prepared<'a> {
+    sockets: SelectAll<BoxStream<'a, Candidate>>,
     mapping: Option<Mapping>,
 }
 
-impl Prepared {
+impl Prepared<'_> {
     pub async fn connect(
         self,
         nonce: [u8; 16],
         offerer: bool,
-        attempt: Attempt<'_>,
-    ) -> io::Result<(TcpStream, Option<Mapping>)> {
+    ) -> io::Result<(TcpStream, Origin, Option<Mapping>)> {
         // Several address pairs may succeed. The offerer acknowledges exactly
         // one stream. Each side proves it saw the same iroh control exchange.
         let proof = blake3::derive_key("locall TCP candidate selection v1", &nonce);
         let (hello, ack) = proof.split_at(16);
-        for (ipv6, dials) in self.listeners {
-            attempt.start_sockets(ipv6, dials, true);
-        }
         let mut streams = self
             .sockets
-            .map(|(ipv6, candidate)| async move {
-                let mut socket = candidate
-                    .inspect_err(|(stage, error)| {
-                        tracing::debug!(?stage, %error, "TCP candidate failed");
-                        attempt.socket_result(ipv6, *stage);
-                    })
-                    .ok()?;
-                attempt.socket_result(ipv6, TcpStage::Connected);
+            .map(|(mut socket, origin)| async move {
                 if !offerer {
                     socket.write_all(hello).await.ok()?;
                 }
                 let mut received = [0; 16];
                 socket.read_exact(&mut received).await.ok()?;
-                (received == if offerer { hello } else { ack }).then_some(socket)
+                (received == if offerer { hello } else { ack }).then_some((socket, origin))
             })
             .buffer_unordered(16);
         while let Some(result) = streams.next().await {
-            let Some(mut socket) = result else { continue };
+            let Some((mut socket, origin)) = result else {
+                continue;
+            };
             if offerer {
                 socket.write_all(ack).await?;
             }
-            return Ok((socket, self.mapping));
+            let mapping = if origin == Origin::Punch {
+                self.mapping
+            } else {
+                None
+            };
+            return Ok((socket, origin, mapping));
         }
         Err(io::ErrorKind::NotConnected.into())
     }
@@ -354,8 +320,7 @@ async fn map_port(port: u16) -> Option<(SocketAddr, Mapping)> {
             return None;
         }
         client.update_local_port(NonZeroU16::new(port)?);
-        let mapped = *observed.wait_for(Option::is_some).await.ok()?;
-        mapped
+        *observed.wait_for(Option::is_some).await.ok()?
     })
     .await
     .ok()??;
@@ -364,19 +329,26 @@ async fn map_port(port: u16) -> Option<(SocketAddr, Mapping)> {
 
 #[test]
 fn service_exit_prioritizes_tcp_addresses_and_preserves_advertised_mappings() {
-    let observed = UdpHint {
+    let observed = DirectHint {
         local: "192.168.1.2".parse().unwrap(),
         peer: "203.0.113.9".parse().unwrap(),
+        nearby: false,
+        from_socket: true,
     };
     let private: SocketAddr = "10.1.1.5:4080".parse().unwrap();
     let mapped: SocketAddr = "203.0.113.9:64080".parse().unwrap();
     let mut remote = vec![private];
-    prioritize(&[observed], &mut remote);
+    prioritize(&[observed], &mut remote, None);
     assert_eq!(
         remote,
         [SocketAddr::new(observed.peer, private.port()), private]
     );
-    let mut remote = vec![private, mapped];
-    prioritize(&[observed], &mut remote);
-    assert_eq!(remote, [mapped, private]);
+    let second: SocketAddr = "100.80.1.6:4081".parse().unwrap();
+    let mut remote = vec![private, second];
+    assert!(!prioritize(&[observed], &mut remote, None));
+    assert!(prioritize(&[observed], &mut remote, Some(second)));
+    assert_eq!(remote[0], SocketAddr::new(observed.peer, second.port()));
+    let mut remote = vec![private, second, mapped];
+    assert!(!prioritize(&[observed], &mut remote, Some(second)));
+    assert_eq!(remote, [mapped, private, second]);
 }

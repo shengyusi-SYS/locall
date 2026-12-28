@@ -1,7 +1,41 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { ActionIcon, Group, Stack, Title } from '@mantine/core';
+import { ActionIcon, Group, Stack, Switch, Title } from '@mantine/core';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { IconArrowLeft, IconX } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
+import { api, read } from '../api/client';
+import { entriesQuery, nodeQuery, servicesQuery } from '../api/queries';
+import type { Entry, ProvidedService } from '../api/types';
+import { ErrorNotice } from './shared';
+
+export function ServiceSwitch(props: { entry: Entry } | { service: ProvidedService }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const local = 'entry' in props;
+  const enabled = local ? props.entry.service_enabled : props.service.enabled;
+  const change = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      if (local) {
+        await read(api.PATCH('/api/v1/entries/{entry_id}', {
+          params: { path: { entry_id: props.entry.id } }, body: { service_enabled: enabled },
+        }));
+      } else {
+        await read(api.PATCH('/api/v1/services/{service_id}', {
+          params: { path: { service_id: props.service.id } }, body: { enabled },
+        }));
+      }
+    },
+    onSuccess: () => Promise.all([local ? entriesQuery : servicesQuery, nodeQuery]
+      .map(({ queryKey }) => client.invalidateQueries({ queryKey }))),
+  });
+  return <>
+    <Switch className="setting-switch" labelPosition="left" label={t(local ? 'entry.useHere' : 'service.provide')}
+      description={local && props.entry.provider_enabled === false ? t('entry.providerDisabled') : undefined}
+      checked={change.isPending ? change.variables : enabled !== false} disabled={change.isPending}
+      onChange={(event) => change.mutate(event.currentTarget.checked)} />
+    <ErrorNotice error={change.error} />
+  </>;
+}
 
 export function ServicePanel({ title, scope, onClose, children }: {
   title: string; scope: ReactNode; onClose: () => void; children: ReactNode;

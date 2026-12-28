@@ -12,16 +12,17 @@ use clap::{
 use dialoguer::{Input, Select};
 use locall_core::{
     CoreError, CreateShareLink, CreatedShareLink, EntryPort, GrantRequest, SHARE_LINK_PREFIX,
-    Service, ShareDuration, ShareLink, ShareOffer, decode_share_link, now_ms,
+    Service, ShareDuration, ShareLink, UseService, decode_share_link, now_ms,
 };
+use locall_manage::ShareOfferView;
 use reqwest::Method;
 use serde_json::json;
 
 use super::{
-    Control, adapters, entry_result, find_device, find_service,
+    Control, adapters, entry, find_device, find_service,
     interactive::{self, DeviceChoice, DevicePurpose},
     invite_qr::Output,
-    list, port_choice, resolve, service_id, show, stdin,
+    list, resolve, service_id, show, stdin,
     table::table,
     unique_label,
 };
@@ -50,7 +51,7 @@ pub(crate) enum Command {
         link: String,
         #[arg(long, help = tr!("help.previewLink"), conflicts_with = "port")]
         preview: bool,
-        #[arg(long, help = tr!("help.retryPort"), value_name = "ENDPOINT=PORT", value_parser = port_choice)]
+        #[arg(long, help = tr!("help.retryPort"), value_name = "ENDPOINT=PORT", value_parser = entry::port_choice)]
         port: Vec<EntryPort>,
     },
     #[command(about = tr!("help.listShares"))]
@@ -135,7 +136,7 @@ pub(super) async fn send(
                 .interact_text()?;
             let Some(index) = Select::new()
                 .with_prompt(tr!("share.duration"))
-                .items(&[
+                .items([
                     tr!("share.hour"),
                     tr!("share.day"),
                     tr!("share.week"),
@@ -262,12 +263,15 @@ pub(super) async fn execute(control: &Control, cmd: Command, json_output: bool) 
                 let message = tr!("share.revoked", device = claim.name);
                 return show(result, json_output, &[], &message);
             }
-            let active = link.claims.iter().filter(|c| c.active).count();
-            if active > 1 && interactive::available(json_output) {
+            let active = link.claims.iter().filter(|c| c.active);
+            if interactive::available(json_output) && active.clone().count() > 1 {
                 let prompt = tr!(
                     "share.confirmEnd",
                     service = link.service_name,
-                    count = active
+                    devices = active
+                        .map(|claim| format!("{} · {}", claim.name, unique_label(&claim.peer_id)))
+                        .collect::<Vec<_>>()
+                        .join(tr!("common.separator"))
                 );
                 if !interactive::confirm_change(&prompt, false, "CONFIRM_REVOKE")? {
                     return Ok(());
@@ -369,7 +373,7 @@ pub(super) fn read_link(input: String) -> Result<String> {
         .into())
 }
 
-async fn preview_link(control: &Control, invitation: &str) -> Result<ShareOffer> {
+async fn preview_link(control: &Control, invitation: &str) -> Result<ShareOfferView> {
     let value = control
         .send(
             Method::POST,
@@ -380,7 +384,8 @@ async fn preview_link(control: &Control, invitation: &str) -> Result<ShareOffer>
     Ok(serde_json::from_value(value)?)
 }
 
-fn summary(offer: &ShareOffer) -> String {
+fn summary(view: &ShareOfferView) -> String {
+    let offer = &view.offer;
     let service = &offer.service;
     let duration = remaining(service.expires_at);
     let access = if offer.already_authorized {
@@ -394,9 +399,10 @@ fn summary(offer: &ShareOffer) -> String {
         provider = offer.provider_name,
         access = access
     );
-    let target = match &service.adapter {
-        Some(adapter) => adapter.id.clone(),
-        None => list::remote_ports(&service.endpoints),
+    let target = match (&view.ready_entry, &service.adapter) {
+        (Some(entry), _) => list::entry_address(entry),
+        (_, Some(adapter)) => adapter.id.clone(),
+        _ => list::remote_ports(&service.endpoints),
     };
     if target.is_empty() {
         label
@@ -405,85 +411,87 @@ fn summary(offer: &ShareOffer) -> String {
     }
 }
 
+fn local_request(service: &locall_core::RemoteService) -> UseService {
+    UseService {
+        peer_id: service.peer_id.clone(),
+        service_id: service.id.clone(),
+        endpoint_id: None,
+        ports: vec![],
+    }
+}
+
 pub(super) async fn accept(
     control: &Control,
     invitation: &str,
     preview: bool,
-    mut ports: Vec<EntryPort>,
+    ports: Vec<EntryPort>,
     json_output: bool,
 ) -> Result<()> {
     let guided = interactive::available(json_output);
-    let mut offer = if preview || guided {
-        let offer = preview_link(control, invitation).await?;
+    let service = if preview || guided {
+        let view = preview_link(control, invitation).await?;
         if preview {
             if json_output {
-                return show(json!(offer), true, &[], "");
+                return show(json!(view), true, &[], "");
             }
-            writeln!(io::stdout(), "{}", summary(&offer))?;
+            writeln!(io::stdout(), "{}", summary(&view))?;
             return Ok(());
         }
-        eprintln!("{}", summary(&offer));
+        if ports.is_empty()
+            && let Some(entry) = &view.ready_entry
+        {
+            return list::saved_entries(control, std::slice::from_ref(entry));
+        }
+        eprintln!("{}", summary(&view));
         if !interactive::confirm_change(tr!("share.connect"), false, "CONFIRM_SHARE")? {
             return Ok(());
         }
-        Some(offer)
+        Some(view.offer.service)
     } else {
         None
     };
+    let mut result = control
+        .send(
+            Method::POST,
+            &["share-links", "claim"],
+            &json!({"invitation":invitation, "ports":ports}),
+        )
+        .await;
+    let mut review = service.as_ref();
     loop {
-        let result = control
-            .send(
-                Method::POST,
-                &["share-links", "claim"],
-                &json!({"invitation":invitation, "ports":ports}),
-            )
-            .await;
-        let value = match result {
-            Ok(value) => value,
-            Err(error) => match error.downcast_ref::<CoreError>().map(|e| e.code.as_str()) {
-                Some("ADAPTER_APPROVAL_REQUIRED") if !guided => {
-                    // Authorization is saved. Resume with service IDs, never echo the link.
-                    let service = preview_link(control, invitation).await?.service;
-                    let command = format!(
-                        "locall entry use {} {}",
-                        unique_label(&service.peer_id),
-                        unique_label(&service.id)
-                    );
-                    bail!(CoreError::new(
-                        "ADAPTER_APPROVAL_REQUIRED",
-                        tr!("share.review", command = command)
-                    ));
-                }
-                Some("ADAPTER_APPROVAL_REQUIRED") => {
-                    let Some(offer) = offer.take() else {
-                        return Err(error);
-                    };
-                    if !adapters::ScriptApproval::default()
-                        .prepare(control, &offer.service, false)
-                        .await?
-                    {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Some("GROUP_CONFLICT") if guided => {
-                    if !interactive::confirm_change(
-                        tr!("prompt.retryGroup"),
-                        false,
-                        "GROUP_CONFLICT",
-                    )? {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                _ => return Err(error),
-            },
+        let error = match result {
+            Ok(value) => return entry::finish(control, value, json_output).await,
+            Err(error) => error,
         };
-        let Some(suggested) =
-            entry_result(control, value, json_output, "locall share accept LINK")?
-        else {
+        let code = error.downcast_ref::<CoreError>().map(|e| e.code.as_str());
+        let Some(service) = &service else {
+            if code == Some("ADAPTER_APPROVAL_REQUIRED") {
+                let service = preview_link(control, invitation).await?.offer.service;
+                let command = entry::use_command(&local_request(&service));
+                bail!(CoreError::new(
+                    "ADAPTER_APPROVAL_REQUIRED",
+                    tr!("share.review", command = command)
+                ));
+            }
+            return Err(error);
+        };
+        let retry = match code {
+            Some("ADAPTER_APPROVAL_REQUIRED") if review.take().is_some() => {
+                adapters::ScriptApproval::default()
+                    .prepare(control, service, false)
+                    .await?
+            }
+            Some("GROUP_CONFLICT") => {
+                interactive::confirm_change(tr!("prompt.retryGroup"), false, "GROUP_CONFLICT")?
+            }
+            _ => return Err(error),
+        };
+        if !retry {
             return Ok(());
-        };
-        ports = suggested;
+        }
+        // The grant is already saved. Only retry the local application group.
+        result = control
+            .send(Method::POST, &["entries"], &local_request(service))
+            .await;
     }
 }

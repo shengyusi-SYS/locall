@@ -4,9 +4,9 @@ import { ActionIcon, Alert, Button, Center, Group, Loader, Menu, Stack, Text, To
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { IconActivity, IconArrowLeft, IconChevronDown, IconDeviceLaptop, IconLogout, IconPencil, IconPlayerPause, IconPlayerPlay, IconSettings, IconX } from '@tabler/icons-react';
-import { ApiError, api, read } from './api/client';
+import { api, read } from './api/client';
 import { type LaunchContext, LocalManagement, useManagementSession, useSessionChange } from './session';
-import { nodeQuery, setForwarding } from './api/queries';
+import { forwardingAction, nodeQuery, setForwarding } from './api/queries';
 import { useInvitationInbox } from './invitationInput';
 import { sampleInterval, workspaceMonitorUrl } from './linkMonitor';
 import { LanguageMenu } from './components/LanguageMenu';
@@ -47,12 +47,16 @@ function ApplicationShell({ local, launch }: { local: boolean; launch?: LaunchCo
   const settings = location.pathname === '/settings';
   const workspacePosition = useRef({ url: '/', scroll: 0, search: '' });
   const disconnected = Boolean(node.error);
-  const runtimeError = node.data?.runtime === 'failed' && node.data.last_error ? new ApiError(0, node.data.last_error) : null;
-  const operationError = logout.error ?? toggle.error ?? runtimeError;
-  const resume = workspace && (node.data?.runtime === 'stopped' || node.data?.runtime === 'failed');
+  const operationError = logout.error ?? toggle.error;
+  const notice = operationError ? <ErrorNotice error={operationError} />
+    : node.data?.runtime === 'failed' && node.data.last_error ? <ErrorNotice detail={node.data.last_error} /> : null;
   const runtime = node.data?.runtime;
+  const resume = workspace && forwardingAction(runtime) === 'start';
+  const enabled = runtime === 'running' || runtime === 'waiting';
+  const waiting = runtime === 'waiting' && !settings;
   const status = disconnected || !runtime ? t('status.busy') : {
-    running: t('status.running'), starting: t('status.starting'), stopping: t('status.pausing'), stopped: t('status.paused'), failed: t('status.failed'),
+    running: node.data?.mobile_network === 'cellular' ? t('network.runningMobile') : t('status.running'),
+    waiting: t('status.waiting'), starting: t('status.starting'), stopping: t('status.pausing'), stopped: t('status.paused'), failed: t('status.failed'),
   }[runtime];
   const controls = <div className="node-controls">
     <Menu position="bottom-end" withinPortal>
@@ -67,9 +71,9 @@ function ApplicationShell({ local, launch }: { local: boolean; launch?: LaunchCo
         </UnstyledButton>
       </Menu.Target>
       <Menu.Dropdown>
-        <Menu.Item leftSection={runtime === 'running' ? <IconPlayerPause size={16} /> : <IconPlayerPlay size={16} />}
+        <Menu.Item leftSection={enabled ? <IconPlayerPause size={16} /> : <IconPlayerPlay size={16} />}
           disabled={!runtime || runtime === 'starting' || runtime === 'stopping' || toggle.isPending}
-          onClick={() => toggle.mutate(runtime !== 'running')}>{runtime === 'running' ? t('node.pause') : runtime === 'failed' ? t('node.retry') : t('node.start')}</Menu.Item>
+          onClick={() => toggle.mutate(!enabled)}>{enabled ? t('node.pause') : runtime === 'failed' ? t('node.retry') : t('node.start')}</Menu.Item>
         <Menu.Item leftSection={<IconPencil size={16} />} disabled={!node.data} onClick={() => setRenaming(true)}>{t('device.rename')}</Menu.Item>
         {!local && <Menu.Item leftSection={<IconLogout size={16} />} disabled={logout.isPending} onClick={() => logout.mutate()}>{t('auth.signOut')}</Menu.Item>}
       </Menu.Dropdown>
@@ -86,13 +90,16 @@ function ApplicationShell({ local, launch }: { local: boolean; launch?: LaunchCo
         onClick={() => location.state?.back ? navigate(-1) : navigate(workspacePosition.current.url)}><IconArrowLeft size={20} /></ActionIcon>
       {controls}
     </div></header>}
-    {(disconnected || resume || inbox.visible || operationError) && <Stack className="app-notices" gap="sm">
+    {(disconnected || resume || waiting || inbox.visible || notice) && <Stack className="app-notices" gap="sm">
       {disconnected
         ? <Alert color="yellow"><Group justify="space-between"><Text size="sm">{t('node.unreachable')}</Text><Button variant="subtle" size="compact-sm" loading={node.isFetching} onClick={() => void node.refetch()}>{t('node.reconnect')}</Button></Group></Alert>
-        : resume ? <Group justify="space-between" wrap="nowrap" gap="sm" className="resume-forwarding">
-          {operationError ? <ErrorNotice error={operationError} /> : <Text size="sm">{status}</Text>}
+        : waiting && !notice ? <Group justify="space-between" gap="xs" className="resume-forwarding">
+          <Text size="sm" role="status">{t('network.waiting')}</Text>
+          <Button variant="light" component={Link} to="/settings?view=network" state={{ back: true }}>{t('network.egress')}</Button>
+        </Group> : resume ? <Group justify="space-between" wrap="nowrap" gap="sm" className="resume-forwarding">
+          {notice ?? <Text size="sm">{status}</Text>}
           <Button variant="light" loading={toggle.isPending} onClick={() => toggle.mutate(true)}>{runtime === 'failed' ? t('node.retry') : t('node.start')}</Button>
-        </Group> : <ErrorNotice error={operationError} />}
+        </Group> : notice}
       {inbox.visible && <Alert px="sm" py={4}>
         <Group wrap="nowrap" gap="xs">
           <Text size="sm" className="row-content">{t('pair.received')}</Text>

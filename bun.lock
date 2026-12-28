@@ -13,7 +13,6 @@
     },
     "mobile": {
       "name": "locall-mobile",
-      "version": "0.1.0",
       "dependencies": {
         "@capacitor-mlkit/barcode-scanning": "catalog:",
         "@capacitor/android": "8.6.3",
@@ -34,7 +33,6 @@
     },
     "web": {
       "name": "locall-web",
-      "version": "0.1.0",
       "dependencies": {
         "@capacitor-mlkit/barcode-scanning": "catalog:",
         "@capacitor/app": "catalog:",

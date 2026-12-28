@@ -1,12 +1,18 @@
 //! The local host owns network selection. Peer and service policy never change it.
 mod bind;
 mod dns;
+mod gateway;
 mod interfaces;
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use gateway::set_mobile_gateways;
+pub(crate) use gateway::{Ipv6Target, RouteWatch};
 pub(crate) use interfaces::LanInterface;
 #[cfg(target_os = "android")]
 pub use interfaces::{AndroidNetwork, set_android_networks};
-pub use interfaces::{Egress, Interface, InterfaceKind, LocalEgress, NetworkInterfaces};
+pub use interfaces::{
+    CellularPolicy, Egress, Interface, InterfaceKind, LocalEgress, NetworkInterfaces,
+};
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,7 +23,6 @@ use std::{
 
 use crate::{CoreError, Node, Settings};
 use iroh::{RelayUrl, TransportAddr, dns::DnsResolver};
-use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Network {
@@ -30,8 +35,10 @@ pub(crate) struct Network {
 struct Routes {
     policy: Egress,
     bind_ip: Option<IpAddr>,
-    interfaces: watch::Sender<NetworkInterfaces>,
+    interfaces: RwLock<NetworkInterfaces>,
     relays: RwLock<HashMap<RelayUrl, IpAddr>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    advertisements: gateway::Advertisements,
 }
 
 pub(crate) fn unavailable() -> CoreError {
@@ -50,41 +57,42 @@ impl Node {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Change {
     Unchanged,
     Updated,
     Rebind,
+    Unavailable,
 }
 
 impl Network {
-    pub(crate) async fn new(settings: &Settings) -> crate::Result<Self> {
-        let interfaces = NetworkInterfaces::read().await;
-        if matches!(&settings.egress, Egress::Interface { .. }) {
-            interfaces
-                .validate(&settings.egress, settings.tcp.bind)
-                .map_err(|_| unavailable())?;
+    pub(crate) async fn new(settings: &Settings) -> Option<Self> {
+        Self::from_interfaces(settings, NetworkInterfaces::read().await)
+    }
+
+    fn from_interfaces(settings: &Settings, interfaces: NetworkInterfaces) -> Option<Self> {
+        if interfaces.waiting(&settings.egress) {
+            return None;
         }
         let routes = Arc::new(Routes {
             policy: settings.egress.clone(),
             bind_ip: settings.tcp.bind.map(|a| a.ip()),
-            interfaces: watch::channel(interfaces).0,
+            interfaces: RwLock::new(interfaces),
             relays: RwLock::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            advertisements: gateway::Advertisements::default(),
         });
-        let scoped = routes.strict()
-            || [true, false].into_iter().any(|v4| {
-                routes
-                    .interfaces
-                    .borrow()
-                    .select(&routes.policy, v4)
-                    .is_some()
-            });
-        let resolver = scoped.then(|| dns::resolver(routes.clone()));
-        Ok(Self { routes, resolver })
+        // Install the hooks even if the requested network comes up after startup.
+        let resolver = (routes.policy != Egress::System).then(|| dns::resolver(routes.clone()));
+        Some(Self { routes, resolver })
     }
 
     pub(crate) fn constrained(&self) -> bool {
         self.routes.policy != Egress::System
+    }
+
+    pub(crate) fn accepts_source(&self, ip: IpAddr) -> bool {
+        !self.routes.strict() || self.source_permitted(ip)
     }
 
     pub(crate) fn allows_gateway_mapping(&self) -> bool {
@@ -92,39 +100,39 @@ impl Network {
     }
 
     pub(crate) fn inventory(&self) -> NetworkInterfaces {
-        self.routes.interfaces.borrow().clone()
+        self.routes.interfaces().clone()
+    }
+
+    pub(crate) fn mobile_network(&self) -> Option<InterfaceKind> {
+        match &self.routes.policy {
+            Egress::PreferPhysical { cellular: Some(_) } => self
+                .routes
+                .interfaces()
+                .binding(&self.routes.policy, true)
+                .map(|nic| nic.kind),
+            _ => None,
+        }
     }
 
     pub(crate) async fn refresh(&self) -> Change {
         let next = NetworkInterfaces::read().await;
-        let current = self.inventory();
-        if next == current {
-            return Change::Unchanged;
+        let change = {
+            let mut current = self.routes.interfaces.write().unwrap();
+            let change = current.change(&next, &self.routes.policy);
+            *current = next;
+            change
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if change != Change::Unchanged {
+            self.routes.advertisements.clear();
         }
-        // HTTP pools and UDP sockets belong to a particular interface. Replace
-        // them only if their actual binding has changed, not for unrelated NICs.
-        let rebind = self.constrained()
-            && [true, false].iter().any(|&v4| {
-                let selected = |list: &NetworkInterfaces| {
-                    list.select(&self.routes.policy, v4).map(|nic| {
-                        (
-                            nic.id.clone(),
-                            nic.index,
-                            nic.dns.clone(),
-                            nic.network_handle,
-                        )
-                    })
-                };
-                selected(&current) != selected(&next)
-            });
-        if rebind {
-            return Change::Rebind;
-        }
-        self.routes.interfaces.send_replace(next);
-        if let Some(resolver) = &self.resolver {
+        // iroh resets the shared resolver itself on a socket rebind.
+        if change == Change::Updated
+            && let Some(resolver) = &self.resolver
+        {
             resolver.reset();
         }
-        Change::Updated
+        change
     }
 
     pub(crate) async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -152,7 +160,7 @@ impl Network {
     }
 
     pub(crate) fn lan_interfaces(&self) -> Vec<LanInterface> {
-        let list = self.routes.interfaces.borrow();
+        let list = self.routes.interfaces();
         let mut interfaces = Vec::new();
         for nic in &list.interfaces {
             for net in &nic.networks {
@@ -169,37 +177,90 @@ impl Network {
         interfaces
     }
 
+    // Stable and temporary addresses can share an exit. Restrict fallback
+    // sources to the selected interface and the same address scope.
+    pub(crate) fn ipv6_alternates(&self, primary: IpAddr) -> Vec<IpAddr> {
+        let IpAddr::V6(v6) = primary else {
+            return Vec::new();
+        };
+        if v6.is_unicast_link_local() || v6.is_loopback() {
+            return Vec::new();
+        }
+        let list = self.routes.interfaces();
+        let Some(nic) = list.interfaces.iter().find(|nic| {
+            nic.addresses.contains(&primary) && self.routes.eligible(&list, nic, false)
+        }) else {
+            return Vec::new();
+        };
+        nic.addresses
+            .iter()
+            .copied()
+            .filter(|&ip| {
+                let IpAddr::V6(other) = ip else { return false };
+                other != v6
+                    && !other.is_unicast_link_local()
+                    && other.is_unique_local() == v6.is_unique_local()
+            })
+            .collect()
+    }
+
     // Keep interface indices local. A receiver supplies its own zone for link-local IPv6.
+    fn bound_addresses<'a>(
+        &self,
+        bound: &'a [SocketAddr],
+    ) -> impl Iterator<Item = (LanInterface, SocketAddr)> + 'a {
+        self.lan_interfaces()
+            .into_iter()
+            .filter_map(move |interface| {
+                let ip = interface.ip;
+                let socket = bound.iter().find(|s| {
+                    s.is_ipv4() == ip.is_ipv4()
+                        && (s.ip().is_unspecified() || s.ip() == ip)
+                        && s.port() != 0
+                })?;
+                Some((interface, SocketAddr::new(ip, socket.port())))
+            })
+    }
+
     pub(crate) fn listen_sockets(
         &self,
         bound: &[SocketAddr],
         multicast: bool,
     ) -> Vec<(u32, SocketAddr)> {
         let mut sockets = BTreeMap::new();
-        for interface in self.lan_interfaces() {
+        for (interface, socket) in self.bound_addresses(bound) {
             if interface.prefix == 0 || (multicast && !interface.multicast) {
                 continue;
             }
-            let ip = interface.ip;
-            let Some(socket) = bound.iter().find(|s| {
-                s.is_ipv4() == ip.is_ipv4()
-                    && (s.ip().is_unspecified() || s.ip() == ip)
-                    && s.port() != 0
-            }) else {
-                continue;
-            };
             let slot = sockets
-                .entry((interface.index, ip.is_ipv4()))
-                .or_insert(SocketAddr::new(ip, socket.port()));
+                .entry((interface.index, socket.is_ipv4()))
+                .or_insert(socket);
             // Prefer a routable address when the interface also has a link-local one.
             if matches!(slot.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local()) {
-                *slot = SocketAddr::new(ip, socket.port());
+                *slot = socket;
             }
         }
         sockets
             .into_iter()
             .map(|((index, _), socket)| (index, socket))
             .collect()
+    }
+
+    /// Offer one address per interface/family first. Keep other routable
+    /// IPv6 addresses for TCP without growing LAN invitations or mDNS.
+    pub(crate) fn tcp_addresses(&self, bound: &[SocketAddr]) -> Vec<SocketAddr> {
+        let mut addresses = Vec::new();
+        for (_, addr) in self.listen_sockets(bound, false) {
+            if !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+        }
+        for (_, addr) in self.bound_addresses(bound) {
+            if addr.is_ipv6() && crate::node::is_unicast(addr) && !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+        }
+        addresses
     }
 
     pub(crate) fn listen_addresses(&self, sockets: &[SocketAddr]) -> Vec<String> {
@@ -218,7 +279,7 @@ impl Network {
         if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
             return None;
         }
-        let list = self.routes.interfaces.borrow();
+        let list = self.routes.interfaces();
         let mut eligible = list.interfaces.iter().filter(|nic| {
             self.routes.eligible(&list, nic, ip.is_ipv4())
                 && nic
@@ -253,7 +314,7 @@ impl Network {
     }
 
     pub(crate) fn source_permitted(&self, ip: IpAddr) -> bool {
-        let list = self.routes.interfaces.borrow();
+        let list = self.routes.interfaces();
         if ip.is_loopback() {
             return !self.routes.strict();
         }
@@ -276,24 +337,25 @@ impl Network {
                 .or_else(|| self.route_source(*addr).ok()),
             _ => local,
         };
-        let list = self.routes.interfaces.borrow();
+        let list = self.routes.interfaces();
         let nic = ip.and_then(|ip| {
             list.interfaces
                 .iter()
                 .find(|nic| nic.addresses.contains(&ip))
         });
-        let fallback_reason =
-            if self.routes.policy == Egress::PreferPhysical && !nic.is_some_and(|n| n.physical) {
-                ip.map(|ip| {
-                    if list.select(&self.routes.policy, ip.is_ipv4()).is_none() {
-                        "no_physical_network".to_string()
-                    } else {
-                        "system_route".to_string()
-                    }
-                })
-            } else {
-                None
-            };
+        let fallback_reason = if matches!(self.routes.policy, Egress::PreferPhysical { .. })
+            && !nic.is_some_and(|n| n.physical)
+        {
+            ip.map(|ip| {
+                if list.select(&self.routes.policy, ip.is_ipv4()).is_none() {
+                    "no_physical_network".to_string()
+                } else {
+                    "system_route".to_string()
+                }
+            })
+        } else {
+            None
+        };
         let on_lan = matches!(remote, TransportAddr::Ip(addr) if nic.is_some_and(|nic| {
             let zone_matches = !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 && v6.scope_id() != nic.index);
             zone_matches && nic.networks.iter().any(|net| {
@@ -312,8 +374,12 @@ impl Network {
 }
 
 impl Routes {
+    fn interfaces(&self) -> std::sync::RwLockReadGuard<'_, NetworkInterfaces> {
+        self.interfaces.read().unwrap()
+    }
+
     fn strict(&self) -> bool {
-        matches!(self.policy, Egress::Interface { .. })
+        self.policy.requires_binding()
     }
 
     fn eligible(&self, list: &NetworkInterfaces, nic: &Interface, v4: bool) -> bool {

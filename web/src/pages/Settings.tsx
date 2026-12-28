@@ -5,9 +5,8 @@ import { useMediaQuery } from '@mantine/hooks';
 import { IconActivity, IconApps, IconDeviceDesktop, IconLock, IconNetwork } from '@tabler/icons-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useSearchParams } from 'react-router-dom';
-import { version } from '../../package.json';
 import { api, read } from '../api/client';
-import { nodeQuery, setForwarding, settingsQuery } from '../api/queries';
+import { hostingQuery, nodeQuery, saveSettings, setForwarding, setStartup, settingsQuery } from '../api/queries';
 import type { NodeView, Settings } from '../api/types';
 import { AdapterSettings } from '../components/AdapterSettings';
 import { DeviceNameForm } from '../components/DeviceNaming';
@@ -89,9 +88,7 @@ function ManagementAddress({ settings }: { settings: Settings }) {
   const address = listen ?? settings.management_listen;
   const changed = address.trim() !== settings.management_listen;
   const mutation = useCommand(async () => {
-    const result = await read(api.PATCH('/api/v1/settings', { body: { management_listen: address.trim() } }));
-    await client.cancelQueries({ queryKey: settingsQuery.queryKey });
-    client.setQueryData(settingsQuery.queryKey, result);
+    await saveSettings(client, { management_listen: address.trim() });
     setListen(undefined);
   });
   return <form onSubmit={(event) => {
@@ -121,19 +118,9 @@ function DeviceSettings({ settings, node }: { settings: Settings; node?: NodeVie
   const { t } = useTranslation();
   const client = useQueryClient();
   const nativeHost = Boolean(window.locallHost?.fetch);
-  const hosting = useQuery({ queryKey: ['hosting'], queryFn: () => read(api.GET('/api/v1/hosting')) });
+  const hosting = useQuery(hostingQuery);
   const running = useCommand((enabled: boolean) => setForwarding(client, enabled));
-  const startup = useCommand(async (enabled: boolean) => {
-    const result = await read(api.PATCH('/api/v1/hosting', { body: { enabled } }));
-    client.setQueryData(['hosting'], result);
-    client.setQueryData(settingsQuery.queryKey, (current) => current && ({ ...current, start_on_boot: result.enabled }));
-  });
-  const savedStartup = settings.start_on_boot ? t('common.on') : t('common.off');
-  let startupDescription = hosting.data?.reason ? messageText(hosting.data.reason) : undefined;
-  if (hosting.isError) startupDescription = t('settings.unknown', { saved: savedStartup });
-  else if (hosting.data?.supported && hosting.data.enabled !== Boolean(settings.start_on_boot)) {
-    startupDescription = t('settings.actual', { actual: hosting.data.enabled ? t('common.on') : t('common.off'), saved: savedStartup });
-  }
+  const startup = useCommand((enabled: boolean) => setStartup(client, enabled));
   return <Stack gap="xl">
     <div>
       <Title order={2} mb="xs">{t('settings.name')}</Title>
@@ -147,16 +134,16 @@ function DeviceSettings({ settings, node }: { settings: Settings; node?: NodeVie
         onChange={(event) => running.mutate(event.currentTarget.checked)} />
       <ErrorNotice error={running.error} />
       <Switch className="setting-switch" labelPosition="left" label={nativeHost ? t('settings.boot') : t('settings.login')}
-        checked={startup.isPending ? startup.variables : hosting.data?.enabled ?? settings.start_on_boot}
-        description={startupDescription}
+        checked={startup.isPending ? startup.variables : Boolean(hosting.data?.enabled)}
+        description={hosting.data?.reason ? messageText(hosting.data.reason) : undefined}
         disabled={hosting.isError || !hosting.data?.supported || startup.isPending} onChange={(event) => startup.mutate(event.currentTarget.checked)} />
-      <ErrorNotice error={startup.error} />
+      <ErrorNotice error={startup.error ?? hosting.error} />
       {hosting.error && <Button variant="default" onClick={() => void hosting.refetch()}>{t('common.reload')}</Button>}
     </Stack>
     <div>
       <Group justify="space-between" gap="xs">
         {node?.device_id && <Title order={2}>{t('device.id')}</Title>}
-        <Text size="xs" c="dimmed">Locall {version}</Text>
+        {node?.version && <Text size="xs" c="dimmed">Locall {node.version}</Text>}
       </Group>
       {node?.device_id && <CopyValue value={node.device_id} />}
     </div>

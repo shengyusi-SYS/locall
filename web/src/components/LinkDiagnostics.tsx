@@ -3,10 +3,10 @@ import { Accordion, Anchor, Button, Group, Stack, Text } from '@mantine/core';
 import { IconAlertCircle, IconCircleCheck, IconRadar } from '@tabler/icons-react';
 import { Link } from 'react-router-dom';
 import { notifications } from '@mantine/notifications';
-import { api, ApiError, errorText, read } from '../api/client';
+import { api, businessErrorText, read } from '../api/client';
 import type { LinkCheck, LinkReport } from '../api/types';
 import { formats, messageText } from '../i18n';
-import { type diagnosis, discoveryState, stationIssue } from '../linkMonitor';
+import { discoveryState, stationIssue } from '../linkMonitor';
 import { formatLatency } from '../servicePresentation';
 import { outcome, type StationFocus } from './StationList';
 import { ErrorNotice, useCommand } from './shared';
@@ -85,26 +85,26 @@ function DiscoveryResult({ value }: { value: LinkCheck['remote'] }) {
   </div>;
 }
 
-export function CheckResult({ check, message, inspect }: {
-  check: LinkCheck; message: ReturnType<typeof diagnosis>; inspect: (focus: StationFocus) => void;
+export function CheckResult({ check, peer, inspect }: {
+  check: LinkCheck; peer: string; inspect: (focus: StationFocus) => void;
 }) {
   const { t } = useTranslation();
-  const error = check.directory_error;
-  const issue = message !== 'directoryOk';
-  const relay = message === 'homeProblem' || message === 'dialProblem';
-  const discovery = ['remoteMissing', 'lookupProblem', 'directoryPartial'].includes(message);
+  const { directory_error: error, diagnosis } = check;
+  const issue = diagnosis !== 'responded';
+  const relay = diagnosis === 'relay_unavailable';
+  const discovery = diagnosis === 'record_missing' || diagnosis === 'lookup_failed';
   return <Accordion className="link-check" data-error={issue} aria-live="polite">
     <Accordion.Item value="result">
       <Accordion.Control icon={issue ? <IconAlertCircle size={18} /> : <IconCircleCheck size={18} />}>
         <Group gap="xs" wrap="nowrap">
-          <Text span size="sm" fw={500} className="row-content">{t(`monitor.${message}`)}</Text>
+          <Text span size="sm" fw={500} className="row-content">{t(`monitor.check_${diagnosis}`)}</Text>
           <Text span size="xs" c="dimmed">{formats.time(check.at)}</Text>
         </Group>
       </Accordion.Control>
       <Accordion.Panel>
         <div className="link-diagnostics">
           <Text size="xs" c="dimmed">{t('monitor.directory')}</Text>
-          <Text size="sm">{error ? errorText(new ApiError(0, error)) + ' · ' + error.code : t('monitor.responded')} · {formatLatency(check.directory_ms)}</Text>
+          <Text size="sm">{error ? businessErrorText(error) + ' · ' + error.code : t('monitor.responded')} · {formatLatency(check.directory_ms)}</Text>
           <Text size="xs" c="dimmed">{t('network.discoveryLan')}</Text>
           <Text size="sm">{check.lan_addresses.join(' · ') || t('monitor.notObserved')}</Text>
           <Text size="xs" c="dimmed">{t('network.history')}</Text>
@@ -127,7 +127,10 @@ export function CheckResult({ check, message, inspect }: {
           onClick={() => inspect({ group: relay ? 'relays' : 'discovery' })}>
           {t(relay ? 'monitor.inspectRelays' : 'monitor.inspectDiscovery')}
         </Anchor>}
-        {message === 'proxyProblem' && <Anchor component={Link} to="/settings?view=network" state={{ back: true }} size="sm" mt="sm">{t('monitor.settings')}</Anchor>}
+        {['proxy_unreachable', 'no_discovery', 'lan_missing'].includes(diagnosis) &&
+          <Anchor component={Link} to="/settings?view=network" state={{ back: true }} size="sm" mt="sm">{t('monitor.settings')}</Anchor>}
+        {['fixed_mismatch', 'fixed_unreachable'].includes(diagnosis) &&
+          <Anchor component={Link} to={`/devices/${peer}`} state={{ back: true }} size="sm" mt="sm">{t('device.addresses')}</Anchor>}
       </Accordion.Panel>
     </Accordion.Item>
   </Accordion>;

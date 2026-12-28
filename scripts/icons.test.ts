@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import sharp from 'sharp';
 import { root } from './run';
+import { numericVersion, version } from './version';
 
 const read = (path: string) => readFileSync(resolve(root, path));
 
@@ -27,9 +28,10 @@ test.skipIf(process.platform !== 'darwin')('the signed macOS launcher uses the L
   const dir = mkdtempSync(resolve(tmpdir(), 'locall-icon-'));
   try {
     const app = resolve(dir, 'Locall.app');
-    execFileSync('bash', [resolve(root, 'packaging/macos/desktop.sh'), 'bundle', '', app]);
+    execFileSync('bash', [resolve(root, 'packaging/macos/desktop.sh'), 'bundle', version, app]);
     const plist = resolve(app, 'Contents/Info.plist');
     const info = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', plist], { encoding: 'utf8' }));
+    expect(info.CFBundleShortVersionString).toBe(numericVersion);
     expect(info.CFBundleIconName).toBeUndefined();
     const icon = resolve(app, 'Contents/Resources', info.CFBundleIconFile);
     expect(readFileSync(icon)).toEqual(read('packaging/macos/Locall.icns'));

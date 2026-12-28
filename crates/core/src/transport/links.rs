@@ -1,13 +1,13 @@
 //! Bounded, passive observations. Only an explicit check performs network I/O.
 use std::{
     collections::{BTreeSet, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
 use futures_util::{Stream, StreamExt, stream};
 use iroh::{
-    EndpointId, RelayUrl, TransportAddr, Watcher,
+    EndpointId, RelayUrl, TransportAddr,
     address_lookup::PkarrError,
     endpoint::{
         Connection, ConnectionError, LocalTransportAddr, Path, PathAbandonReason, PathEvent,
@@ -17,18 +17,22 @@ use iroh::{
 use tokio::time::{Instant, timeout};
 use url::Url;
 
-use super::{
-    TransportRuntime,
-    carrier::{self, Carrier},
-};
+use super::{TransportRuntime, carrier};
 use crate::{
-    ConnectionPath, CoreError, DiscoveryCheck, LinkCheck, LinkEnd, LinkHistory, LinkReport,
-    LinkSample, LivePath, Node, PathTarget, ProxyCheck, Result, ServiceConnectionKey,
-    ServiceDirection, ServiceTrafficRate, model::now_ms,
+    ConnectionPath, CoreError, DiscoveryCheck, FixedAddressCheck, FixedAddressState,
+    LanDiscoveryStatus, LinkChange, LinkCheck, LinkDiagnosis, LinkEnd, LinkHistory, LinkReport,
+    LinkSample, LivePath, Node, PathTarget, ProxyCheck, RelayHealth, Result, ServiceConnectionKey,
+    ServiceDirection, ServiceTrafficRate,
+    model::now_ms,
+    network::{Ipv6Target, Network},
 };
 
 pub(super) const WINDOW_MS: i64 = 15 * 60 * 1000;
 const CAPACITY: usize = 240;
+
+pub(super) fn ip_version(ipv6: bool) -> u8 {
+    if ipv6 { 6 } else { 4 }
+}
 
 pub(super) fn host(url: &Url) -> String {
     let name = url.host_str().unwrap_or_default().trim_end_matches('.');
@@ -38,45 +42,94 @@ pub(super) fn host(url: &Url) -> String {
     }
 }
 
+/// A single observation of a direct path. A missing UDP source can be
+/// inferred for dialing, but is never reported as an observed socket.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DirectPath {
+    pub(super) local: Option<IpAddr>,
+    pub(super) peer: SocketAddr,
+}
+
+impl DirectPath {
+    pub(super) fn socket(local: SocketAddr, peer: SocketAddr) -> Self {
+        Self {
+            local: Some(local.ip()),
+            peer,
+        }
+    }
+
+    pub(super) fn ipv6_target(self) -> Option<Ipv6Target> {
+        Ipv6Target::new(self.peer.ip(), self.local)
+    }
+
+    pub(super) fn exit(self, network: &Network) -> crate::LocalEgress {
+        network.local_egress(self.local, &TransportAddr::Ip(self.peer))
+    }
+}
+
 // On the QUIC client a fresh UDP socket has an opaque address. Its peer sees
 // an ordinary IP path. Both must derive the same pin from the socket family.
 #[derive(Clone)]
 pub(super) enum Candidate {
-    Udp(SocketAddr),
-    UdpPort(SocketAddr),
-    Tcp,
+    Udp(DirectPath),
+    UdpPort(DirectPath, u16),
+    Tcp(DirectPath),
     Relay(RelayUrl),
 }
 
 impl Candidate {
-    pub(super) fn resolve(addr: &TransportAddr, carrier: Option<&Carrier>) -> Option<Self> {
-        match addr {
-            TransportAddr::Ip(peer) => Some(Self::Udp(*peer)),
+    pub(super) fn resolve(
+        path: &Path<'_>,
+        socket: impl FnOnce(&iroh::endpoint::transports::CustomAddr) -> Option<(SocketAddr, SocketAddr)>,
+    ) -> Option<Self> {
+        match path.remote_addr() {
+            TransportAddr::Ip(peer) => {
+                let local = match path.local_addr() {
+                    LocalTransportAddr::Ip(ip) => ip.filter(|ip| !ip.is_unspecified()),
+                    _ => None,
+                };
+                Some(Self::Udp(DirectPath { local, peer: *peer }))
+            }
             TransportAddr::Relay(url) => Some(Self::Relay(url.clone())),
-            TransportAddr::Custom(remote) => match carrier::kind(remote)? {
-                ConnectionPath::Direct => Some(Self::UdpPort(carrier?.path(remote)?.local_addr)),
-                ConnectionPath::Tcp => Some(Self::Tcp),
-                ConnectionPath::Relay => None,
-            },
+            TransportAddr::Custom(remote) => {
+                let (local, peer) = socket(remote)?;
+                let direct = DirectPath::socket(local, peer);
+                match carrier::kind(remote)? {
+                    ConnectionPath::Direct => Some(Self::UdpPort(direct, local.port())),
+                    ConnectionPath::Tcp => Some(Self::Tcp(direct)),
+                    ConnectionPath::Relay => None,
+                }
+            }
             _ => None,
         }
     }
 
     pub(super) fn kind(&self) -> ConnectionPath {
         match self {
-            Self::Udp(_) | Self::UdpPort(_) => ConnectionPath::Direct,
-            Self::Tcp => ConnectionPath::Tcp,
+            Self::Udp(_) | Self::UdpPort(..) => ConnectionPath::Direct,
+            Self::Tcp(_) => ConnectionPath::Tcp,
             Self::Relay(_) => ConnectionPath::Relay,
+        }
+    }
+
+    pub(super) fn direct(&self) -> Option<DirectPath> {
+        match self {
+            Self::Udp(path) | Self::UdpPort(path, _) | Self::Tcp(path) => Some(*path),
+            Self::Relay(_) => None,
+        }
+    }
+
+    pub(super) fn exit(&self, network: &Network) -> crate::LocalEgress {
+        match self {
+            Self::Relay(url) => network.local_egress(None, &TransportAddr::Relay(url.clone())),
+            Self::Udp(path) | Self::UdpPort(path, _) | Self::Tcp(path) => path.exit(network),
         }
     }
 
     pub(super) fn target(&self) -> PathTarget {
         PathTarget {
             path: self.kind(),
-            ip_version: match self {
-                Self::Udp(addr) | Self::UdpPort(addr) => Some(if addr.is_ipv4() { 4 } else { 6 }),
-                _ => None,
-            },
+            ip_version: self.direct().map(|path| ip_version(path.peer.is_ipv6())),
             relay_host: match self {
                 Self::Relay(url) => Some(host(url)),
                 _ => None,
@@ -85,37 +138,22 @@ impl Candidate {
     }
 }
 
-pub(super) fn local_egress(
-    network: &crate::network::Network,
-    lookup: impl FnOnce(
-        &iroh::endpoint::transports::CustomAddr,
-    ) -> Option<(std::net::IpAddr, std::net::SocketAddr)>,
-    path: &Path<'_>,
-) -> crate::LocalEgress {
-    match (path.local_addr(), path.remote_addr()) {
-        (_, TransportAddr::Custom(remote)) => lookup(remote)
-            .map(|(local, peer)| network.local_egress(Some(local), &TransportAddr::Ip(peer)))
-            .unwrap_or_default(),
-        (LocalTransportAddr::Ip(ip), remote) => network.local_egress(*ip, remote),
-        (_, remote) => network.local_egress(None, remote),
-    }
-}
-
 /// A policy may exclude an open path. Keep it visible as an observation but
 /// never promote it to the selected service route.
 pub(super) fn open_paths(
     connection: &Connection,
-    carrier: Option<&Carrier>,
+    socket: impl Fn(&iroh::endpoint::transports::CustomAddr) -> Option<(SocketAddr, SocketAddr)>,
     classify: impl Fn(&Path<'_>, &Candidate) -> Option<(bool, bool, Option<u16>)>,
 ) -> Vec<crate::OpenPath> {
     connection
         .paths()
         .iter()
         .filter_map(|path| {
-            let candidate = Candidate::resolve(path.remote_addr(), carrier)?;
+            let candidate = Candidate::resolve(&path, &socket)?;
             let (selected, selectable, udp_client_port) = classify(&path, &candidate)?;
             let reading = Reading::new(connection, &path, &candidate);
             Some(crate::OpenPath {
+                ipv6_target: candidate.direct().and_then(DirectPath::ipv6_target),
                 udp_client_port,
                 id: path.id().to_string(),
                 route: reading.route,
@@ -245,8 +283,8 @@ impl Reading {
     pub(super) fn control(connection: &Connection, peer: &super::Peer) -> Option<Self> {
         let paths = connection.paths();
         let path = paths.iter().find(|path| path.is_selected())?;
-        let candidate = Candidate::resolve(path.remote_addr(), None)?;
-        let exit = local_egress(&peer.network, |remote| peer.tcp.socket_addrs(remote), &path);
+        let candidate = Candidate::resolve(&path, |addr| peer.tcp.socket_addrs(addr))?;
+        let exit = candidate.exit(&peer.network);
         Some(Self::new(connection, &path, &candidate).with_egress(exit))
     }
 
@@ -278,6 +316,7 @@ impl Reading {
 pub(super) struct History {
     samples: VecDeque<LinkSample>,
     baseline: Option<Counters>,
+    relay_since: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -292,6 +331,50 @@ pub(super) struct SampleWindow {
 }
 
 impl History {
+    // QUIC and the interface inventory update independently. Compare known
+    // exits only within this path, even if a sample in between had no name.
+    fn changed_exit(&self, exit: &crate::LocalEgress) -> bool {
+        let Some(id) = exit.identity() else {
+            return false;
+        };
+        for sample in self.samples.iter().rev() {
+            if let Some(old) = sample.local_egress.as_ref().and_then(|e| e.identity()) {
+                return old != id;
+            }
+            if sample.change == Some(LinkChange::Path) {
+                break;
+            }
+        }
+        false
+    }
+
+    // One interval belongs to one loss, even if several paths changed before
+    // traffic resumed. Never attribute a later connection's data to the old one.
+    pub(super) fn received_after_gap(&mut self, previous: i64, now: i64) {
+        let Some(change) = self
+            .samples
+            .iter_mut()
+            .rev()
+            .take_while(|s| s.at >= previous)
+            .find(|s| s.ended.is_some())
+        else {
+            return;
+        };
+        if change.at <= now
+            && matches!(
+                change.ended,
+                Some(
+                    LinkEnd::PathTimeout
+                        | LinkEnd::PeerRetired
+                        | LinkEnd::NetworkChange
+                        | LinkEnd::PathRetired
+                )
+            )
+        {
+            change.receive_gap_ms = Some((now - previous) as u64);
+        }
+    }
+
     pub(super) fn is_recent(&self, now: i64) -> bool {
         self.samples.back().is_some_and(|s| s.at >= now - WINDOW_MS)
     }
@@ -312,6 +395,7 @@ impl History {
         if self.samples.back().is_some_and(|s| s.at > at) {
             self.samples.clear();
             self.baseline = None;
+            self.relay_since = None;
         }
         // Prune even when the current failure or idle state is unchanged.
         // Keep just the final transition for deduplication beyond the display window.
@@ -327,18 +411,21 @@ impl History {
         let decision_reason = reading.as_ref().and_then(|r| r.decision_reason);
         let local_egress = reading.as_ref().and_then(|r| r.local_egress.as_ref());
         let previous_egress = previous.and_then(|s| s.local_egress.as_ref());
-        let same_path = counters
-            .is_some_and(|(a, b)| a.connection == b.connection && a.path == b.path)
-            && previous_egress.and_then(|e| e.identity())
-                == local_egress.and_then(|e| e.identity());
+        let same_route =
+            counters.is_some_and(|(a, b)| a.connection == b.connection && a.path == b.path);
+        let exit = local_egress.and_then(|e| e.identity());
+        let same_path = same_route && previous_egress.and_then(|e| e.identity()) == exit;
+        let status_changed = previous.is_some_and(|last| {
+            last.error_code != error_code
+                || last.decision_reason != decision_reason
+                || previous_egress.and_then(|e| e.fallback_reason.as_ref())
+                    != local_egress.and_then(|e| e.fallback_reason.as_ref())
+        });
         if let Some(last) = previous {
             // Directory replies also wake maintenance. Do not overweight bursts,
             // or keep repeating an idle/failed state every five seconds.
-            if last.error_code == error_code
+            if !status_changed
                 && (ended.is_none() || (last.route.is_none() && last.ended == ended))
-                && last.decision_reason == decision_reason
-                && previous_egress.and_then(|e| e.fallback_reason.as_ref())
-                    == local_egress.and_then(|e| e.fallback_reason.as_ref())
                 && ((reading.is_none() && last.route.is_none())
                     || (same_path && at - last.at < 4000))
             {
@@ -347,6 +434,16 @@ impl History {
         } else if reading.is_none() && error_code.is_none() && ended.is_none() {
             return None;
         }
+        let moved = if same_route {
+            !same_path && local_egress.is_some_and(|e| self.changed_exit(e))
+        } else {
+            previous.is_some_and(|s| s.route.is_some() || reading.is_some())
+        };
+        let change = if ended.is_some() || moved {
+            Some(LinkChange::Path)
+        } else {
+            status_changed.then_some(LinkChange::Status)
+        };
         let interval = counters
             .zip(previous)
             .filter(|(_, s)| same_path && (1..=10_000).contains(&(at - s.at)));
@@ -377,6 +474,15 @@ impl History {
         });
         let local_egress = local_egress.cloned();
         let (route, baseline) = reading.map(|r| (r.route, r.counters)).unzip();
+        let relay_duration_ms = if route
+            .as_ref()
+            .is_some_and(|r| r.path == ConnectionPath::Relay)
+        {
+            self.relay_since.get_or_insert(at);
+            None
+        } else {
+            self.relay_since.take().map(|start| (at - start) as u64)
+        };
         self.baseline = baseline;
         if self.samples.len() >= CAPACITY
             || self.samples.back().is_some_and(|s| s.at < at - WINDOW_MS)
@@ -385,7 +491,10 @@ impl History {
         }
         self.samples.push_back(LinkSample {
             at,
+            change,
             ended,
+            receive_gap_ms: None,
+            relay_duration_ms,
             path_id: self.baseline.as_ref().map(|c| c.path.to_string()),
             decision_reason,
             local_egress,
@@ -406,6 +515,7 @@ impl History {
             open_paths: vec![],
             tcp_carrier: Default::default(),
             tcp_attempt: None,
+            ipv6_route: None,
             samples: self
                 .samples
                 .iter()
@@ -428,15 +538,35 @@ impl Node {
     ) -> Result<LinkHistory> {
         self.require_paired_peer(peer_id).await?;
         let runtime = self.transport().await?;
-        let mut snapshot = match service {
-            None => runtime.peers.history(peer_id).await,
-            Some((service_id, direction)) => runtime.services.history(&ServiceConnectionKey {
+        let mut snapshot = if let Some((service_id, direction)) = service {
+            let mut history = runtime.services.history(&ServiceConnectionKey {
                 peer_id: peer_id.to_owned(),
                 service_id,
                 direction,
-            }),
+            });
+            history.tcp_carrier = runtime.peers.tcp_state(peer_id, history.now).await;
+            history
+        } else {
+            runtime.peers.history(peer_id).await
         };
-        runtime.peers.describe_tcp(peer_id, &mut snapshot).await;
+        // An unsuccessful TCP check can have a different destination from
+        // the working fallback. Inspect that address while the result is visible.
+        let mut targets = snapshot
+            .tcp_attempt
+            .as_ref()
+            .map(|a| a.ipv6_targets.clone())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            let paths = &snapshot.open_paths;
+            targets.extend(
+                paths
+                    .iter()
+                    .filter(|p| p.selected)
+                    .chain(paths.iter().filter(|p| !p.selected))
+                    .filter_map(|p| p.ipv6_target),
+            );
+        }
+        snapshot.ipv6_route = runtime.network.ipv6_route_info(targets).await;
         Ok(snapshot)
     }
 
@@ -461,7 +591,17 @@ impl Node {
         );
         let mut fixed_addresses = fixed?;
         runtime.verified_fixed(id, &mut fixed_addresses).await;
+        let lan = runtime.discovery.address(id);
+        let diagnosis = diagnose(
+            directory_error.as_ref(),
+            &fixed_addresses,
+            lan.is_some(),
+            &remote,
+            proxy,
+            &runtime.link_report(),
+        );
         Ok(LinkCheck {
+            diagnosis,
             fixed_addresses,
             proxy,
             at: now_ms(),
@@ -469,9 +609,7 @@ impl Node {
             directory_error,
             local,
             remote,
-            lan_addresses: runtime
-                .discovery
-                .address(id)
+            lan_addresses: lan
                 .map(|address| address.ip_addrs().map(ToString::to_string).collect())
                 .unwrap_or_default(),
             history_addresses: self
@@ -481,79 +619,6 @@ impl Node {
                 .map(ToString::to_string)
                 .collect(),
         })
-    }
-
-    pub async fn reprobe_links(&self) -> Result<()> {
-        let runtime = self.transport().await?;
-        self.refresh_network(&runtime, true).await?;
-        self.transport().await?.retry_rejected_relays().await
-    }
-
-    // The watcher may replace the runtime. It cannot be a child task of the
-    // runtime it shuts down, which waits for all of its children to exit.
-    pub(super) fn watch_network(&self, runtime: &TransportRuntime) {
-        let mut epoch = runtime.endpoint.network_epoch();
-        let node = self.clone();
-        let runtime = runtime.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _=runtime.cancellation.cancelled()=>break,
-                    result=epoch.updated()=>if result.is_err(){break},
-                }
-                if let Err(error) = node.refresh_network(&runtime, false).await {
-                    tracing::warn!(code=%error.code, "Could not refresh network");
-                }
-            }
-        });
-    }
-
-    pub(super) async fn refresh_network(
-        &self,
-        runtime: &TransportRuntime,
-        notify: bool,
-    ) -> Result<()> {
-        use crate::network::Change;
-        let mut current = self.inner.runtime.write().await;
-        if runtime.cancellation.is_cancelled() {
-            return Ok(());
-        }
-        let change = runtime.network.refresh().await;
-        match change {
-            Change::Rebind => {
-                // Rebuild the scoped DNS/HTTP pools together with the sockets,
-                // retaining the settings actually in use until the next Apply.
-                let Some(previous) = current.take() else {
-                    return Ok(());
-                };
-                self.shutdown(previous).await?;
-                return self.activate(current, runtime.settings.clone()).await;
-            }
-            Change::Unchanged if !notify => return Ok(()),
-            Change::Unchanged => {
-                // A foreground notification is also an opportunity to retry failed
-                // listeners. Keep working ones and the current measurements intact.
-                if runtime.tcp_listener_status().1.is_some() {
-                    runtime.start_tcp_listener().await;
-                }
-                if !runtime.discovery.available() && runtime.settings.lan_discovery {
-                    runtime.discovery.restart();
-                }
-            }
-            Change::Updated => {
-                runtime.start_tcp_listener().await;
-                runtime.discovery.restart();
-                runtime
-                    .services
-                    .refresh_routes(&runtime.infrastructure.tracker);
-                runtime.observations.reset();
-            }
-        }
-        runtime.peers.reset_delays(change == Change::Updated).await;
-        if notify {
-            runtime.endpoint.network_change().await;
-        }
-        Ok(())
     }
 }
 
@@ -593,6 +658,69 @@ impl TransportRuntime {
             super::tracker::collect(id == self.endpoint.id(), query).await;
         report.relay_hosts = hosts.into_iter().collect();
         report
+    }
+}
+
+fn diagnose(
+    error: Option<&CoreError>,
+    fixed: &[FixedAddressCheck],
+    on_lan: bool,
+    remote: &DiscoveryCheck,
+    proxy: ProxyCheck,
+    report: &LinkReport,
+) -> LinkDiagnosis {
+    use LinkDiagnosis::*;
+    if fixed
+        .iter()
+        .any(|a| a.state == FixedAddressState::IdentityMismatch)
+    {
+        return FixedMismatch;
+    }
+    let Some(error) = error else { return Responded };
+    if !super::is_network_error(error) {
+        return DirectoryError;
+    }
+    // A live address is more useful than an unrelated relay outage. A historical
+    // UDP port alone says nothing about where the peer is listening now.
+    if on_lan
+        || remote.has_direct_hints
+        || fixed.iter().any(|a| {
+            matches!(
+                a.state,
+                FixedAddressState::Reachable | FixedAddressState::Verified
+            )
+        })
+    {
+        return PeerUnreachable;
+    }
+    if !remote.enabled {
+        return if !fixed.is_empty() {
+            FixedUnreachable
+        } else if report.lan.status == LanDiscoveryStatus::Disabled {
+            NoDiscovery
+        } else {
+            LanMissing
+        };
+    }
+    if !matches!(proxy, ProxyCheck::Disabled | ProxyCheck::Reachable) {
+        return ProxyUnreachable;
+    }
+    if !report.relays.is_empty()
+        && !report
+            .relays
+            .iter()
+            .any(|r| r.health == RelayHealth::Connected)
+    {
+        return RelayUnavailable;
+    }
+    if !remote.relay_hosts.is_empty() {
+        PeerUnreachable
+    } else if remote.records > 0
+        || (remote.missing > 0 && !remote.timed_out && remote.failures == 0)
+    {
+        RecordMissing
+    } else {
+        LookupFailed
     }
 }
 
@@ -692,6 +820,50 @@ mod tests {
                 .skip(2)
                 .all(|s| s.sent_packets.is_none() && s.lost_packets.is_none())
         );
+    }
+
+    #[test]
+    fn only_confirmed_egress_changes_are_path_events() {
+        let mut history = History::default();
+        let mut sample = |at, name: Option<&str>| {
+            let mut r = reading(1, PathId::ZERO, at, 0).unwrap();
+            r.local_egress = Some(crate::LocalEgress {
+                interface_id: name.map(str::to_owned),
+                ..Default::default()
+            });
+            history.record(at as i64, Some(r), None, None);
+        };
+        sample(0, None);
+        sample(50, Some("wifi"));
+        sample(5000, None);
+        sample(5050, Some("mobile"));
+        assert_eq!(
+            history.samples.iter().map(|s| s.change).collect::<Vec<_>>(),
+            [None, None, None, Some(LinkChange::Path)]
+        );
+        assert!(history.samples.iter().all(|s| s.sent_packets.is_none()));
+    }
+
+    #[test]
+    fn a_service_gap_ends_on_data_and_relay_time_ends_on_direct_recovery() {
+        let mut history = History::default();
+        let direct = || reading(1, PathId::ZERO, 1, 0);
+        let relay = |id| {
+            let mut r = reading(1, id, 1, 0).unwrap();
+            r.route.path = ConnectionPath::Relay;
+            Some(r)
+        };
+        history.record(1000, direct(), None, None);
+        history.record(5200, relay(PathId::MAX), None, Some(LinkEnd::PathTimeout));
+        history.received_after_gap(1200, 5400);
+        history.record(8000, relay(PathId::ZERO), None, None);
+        history.record(13200, direct(), None, None);
+        assert_eq!(history.samples[1].receive_gap_ms, Some(4200));
+        assert_eq!(history.samples[2].relay_duration_ms, None);
+        assert_eq!(history.samples[3].relay_duration_ms, Some(8000));
+        history.record(14000, None, None, Some(LinkEnd::PeerClosed));
+        history.received_after_gap(13500, 17000);
+        assert_eq!(history.samples.back().unwrap().receive_gap_ms, None);
     }
 
     #[test]
@@ -807,7 +979,21 @@ mod tests {
             assert_eq!(source.result.http_status, Some(404));
             assert_eq!(source.result.status, crate::StationStatus::Missing);
         }
-        let stations = transport.link_report().stations;
+        let network = transport.link_report();
+        let timed_out = CoreError::new("CONNECT_TIMEOUT", "Timeout");
+        let diagnosis =
+            |error, on_lan| diagnose(error, &[], on_lan, &peer, ProxyCheck::Disabled, &network);
+        // A missing public record must not obscure a working LAN connection.
+        assert_eq!(diagnosis(None, true), LinkDiagnosis::Responded);
+        assert_eq!(
+            diagnosis(Some(&timed_out), true),
+            LinkDiagnosis::PeerUnreachable
+        );
+        assert_eq!(
+            diagnosis(Some(&timed_out), false),
+            LinkDiagnosis::RecordMissing
+        );
+        let stations = network.stations;
         let lookup = stations
             .iter()
             .find(|s| s.kind == crate::StationKind::PkarrLookup)

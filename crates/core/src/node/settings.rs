@@ -61,30 +61,43 @@ impl Node {
     }
 
     pub async fn update_settings(&self, update: UpdateSettings) -> Result<Settings> {
+        let egress_updated = update.egress.is_some();
         let interfaces = update.interfaces(self).await;
-        let (updated, name_changed) = self
-            .execute(move |state| {
-                Box::pin(async move {
-                    let previous = read_settings(&state.pool).await?;
-                    let mut settings = previous.clone();
-                    update.apply(&mut settings, interfaces)?;
-                    if settings != previous {
-                        save(&state.pool, &settings).await?;
-                    }
-                    let name_changed = settings.node_name != previous.node_name;
-                    Ok((settings, name_changed))
-                })
-            })
-            .await?;
-        if name_changed && let Some(runtime) = self.inner.runtime.read().await.clone() {
-            runtime.announce_change(self.clone(), None);
+        let updated = self.store_settings(update, interfaces).await?;
+        if egress_updated && *self.inner.runtime_state.borrow() == crate::RuntimeState::Waiting {
+            self.reconcile_runtime().await?;
         }
         Ok(updated)
+    }
+
+    pub(crate) async fn store_settings(
+        &self,
+        update: UpdateSettings,
+        interfaces: Option<NetworkInterfaces>,
+    ) -> Result<Settings> {
+        let node = self.clone();
+        self.execute(move |state| {
+            Box::pin(async move {
+                let previous = read_settings(&state.pool).await?;
+                let mut settings = previous.clone();
+                update.apply(&mut settings, interfaces)?;
+                if settings != previous {
+                    save(&state.pool, &settings).await?;
+                }
+                if settings.node_name != previous.node_name
+                    && let Some(runtime) = &state.transport
+                {
+                    runtime.announce_change(node, None);
+                }
+                Ok(settings)
+            })
+        })
+        .await
     }
 }
 
 impl UpdateSettings {
-    async fn interfaces(&self, node: &Node) -> Option<NetworkInterfaces> {
+    pub(crate) async fn interfaces(&self, node: &Node) -> Option<NetworkInterfaces> {
         if self.egress.is_some() || self.tcp.is_some_and(|tcp| tcp.bind.flatten().is_some()) {
             Some(node.network_interfaces().await)
         } else {
@@ -168,10 +181,7 @@ impl Settings {
         self.relay_urls.iter().map(|value| {
             let url = parse_relay_url(value)?;
             // Pkarr publishes the complete URL, including any user info or query.
-            if self.infrastructure_mode == "hybrid"
-                && (!url.username().is_empty() || url.password().is_some()
-                    || url.query().is_some() || url.fragment().is_some())
-            {
+            if self.infrastructure_mode == "hybrid" && has_credentials_or_parameters(&url) {
                 return Err(CoreError::invalid(
                     "Hybrid mode publishes relay URLs. Remove credentials, queries and fragments",
                 ));
@@ -189,14 +199,22 @@ pub(crate) fn parse_relay_url(value: &str) -> Result<iroh::RelayUrl> {
         .ok_or_else(|| CoreError::invalid("Invalid relay URL"))
 }
 
+pub(crate) fn has_credentials_or_parameters(url: &url::Url) -> bool {
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+}
+
+fn http_endpoint(value: &str) -> Option<url::Url> {
+    value.parse::<url::Url>().ok().filter(|url| {
+        matches!(url.scheme(), "https" | "http") && url.has_host() && url.port() != Some(0)
+    })
+}
+
 pub(crate) fn parse_discovery_url(value: &str) -> Result<url::Url> {
-    let mut url = value
-        .parse::<url::Url>()
-        .ok()
-        .filter(|url| {
-            matches!(url.scheme(), "https" | "http") && url.has_host() && url.port() != Some(0)
-        })
-        .ok_or_else(|| CoreError::invalid("Invalid discovery URL"))?;
+    let mut url =
+        http_endpoint(value).ok_or_else(|| CoreError::invalid("Invalid discovery URL"))?;
     // iroh appends the z-base-32 key as one path segment. Avoid /pkarr//key.
     if let Ok(mut segments) = url.path_segments_mut() {
         segments.pop_if_empty();
@@ -209,19 +227,8 @@ pub(crate) fn parse_proxy_url(value: &str) -> Result<Option<url::Url>> {
         return Ok(None);
     }
     // Settings are visible to dashboard clients and stored in plain text.
-    value
-        .parse::<url::Url>()
-        .ok()
-        .filter(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.port() != Some(0)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
+    http_endpoint(value)
+        .filter(|url| url.path() == "/" && !has_credentials_or_parameters(url))
         .map(Some)
         .ok_or_else(|| {
             CoreError::invalid("Enter an HTTP or HTTPS proxy address without credentials or a path")
@@ -273,4 +280,54 @@ impl UpdateTcp {
         }
         Ok(tcp)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn waiting_for_network_respects_resume_and_pause() {
+    use crate::{Egress, NodeConfig, RuntimeState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::open(NodeConfig::new(directory.path())).await.unwrap();
+    // Simulate a saved interface that disappeared before startup.
+    let mut settings = node.settings().await.unwrap();
+    settings.keep_running = true;
+    settings.infrastructure_mode = "private".into();
+    settings.egress = Egress::Interface {
+        interface_id: "absent".into(),
+    };
+    node.execute(move |state| Box::pin(async move { save(&state.pool, &settings).await }))
+        .await
+        .unwrap();
+    node.reconcile_runtime().await.unwrap();
+    node.network_changed().await;
+    assert_eq!(
+        node.snapshot().await.unwrap().runtime,
+        RuntimeState::Waiting
+    );
+    assert_eq!(
+        node.transport().await.err().unwrap().code,
+        "EGRESS_UNAVAILABLE"
+    );
+
+    node.update_settings(UpdateSettings {
+        egress: Some(Egress::System),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        node.snapshot().await.unwrap().runtime,
+        RuntimeState::Running
+    );
+    // Disconnect after submitting the edit. The next callback must observe the pause.
+    let mut pause = Box::pin(node.set_keep_running(false));
+    assert!(futures_util::poll!(&mut pause).is_pending());
+    drop(pause);
+    node.network_changed().await;
+    assert!(!node.settings().await.unwrap().keep_running);
+    assert_eq!(
+        node.snapshot().await.unwrap().runtime,
+        RuntimeState::Stopped
+    );
 }

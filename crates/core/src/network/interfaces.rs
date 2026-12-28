@@ -8,10 +8,38 @@ use utoipa::ToSchema;
 pub enum Egress {
     #[default]
     System,
-    PreferPhysical,
+    PreferPhysical {
+        #[serde(default = "default_cellular", skip_serializing_if = "Option::is_none")]
+        cellular: Option<CellularPolicy>,
+    },
     Interface {
         interface_id: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CellularPolicy {
+    Fallback,
+    Auto,
+    Never,
+}
+
+fn default_cellular() -> Option<CellularPolicy> {
+    cfg!(target_os = "android").then_some(CellularPolicy::Fallback)
+}
+
+impl Egress {
+    /// A system fallback could bypass a pinned interface or use mobile data.
+    pub fn requires_binding(&self) -> bool {
+        matches!(
+            self,
+            Self::Interface { .. }
+                | Self::PreferPhysical {
+                    cellular: Some(CellularPolicy::Fallback | CellularPolicy::Never),
+                }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -67,6 +95,7 @@ pub struct Interface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct NetworkInterfaces {
     pub supported_modes: Vec<String>,
+    pub supports_cellular_policy: bool,
     pub scope: Vec<String>,
     pub interfaces: Vec<Interface>,
 }
@@ -123,6 +152,14 @@ fn android_interfaces(mut interfaces: Vec<Interface>) -> Vec<Interface> {
 }
 
 impl Interface {
+    fn binding_key(&self) -> (&str, u32, Option<u64>) {
+        (&self.id, self.index, self.network_handle)
+    }
+
+    fn has_family(&self, v4: bool) -> bool {
+        self.addresses.iter().any(|ip| ip.is_ipv4() == v4)
+    }
+
     #[cfg(windows)]
     pub(super) fn source(&self, v4: bool) -> Option<IpAddr> {
         self.addresses.iter().copied().find(|a| {
@@ -225,6 +262,7 @@ impl NetworkInterfaces {
         }
         Self {
             supported_modes,
+            supports_cellular_policy: cfg!(target_os = "android"),
             scope,
             interfaces,
         }
@@ -233,7 +271,14 @@ impl NetworkInterfaces {
     pub(crate) fn validate(&self, policy: &Egress, bind: Option<SocketAddr>) -> crate::Result<()> {
         let mode = match policy {
             Egress::System => return Ok(()),
-            Egress::PreferPhysical => "prefer_physical",
+            Egress::PreferPhysical { cellular } => {
+                if cellular.is_some() && !self.supports_cellular_policy {
+                    return Err(CoreError::invalid(
+                        "Mobile data settings are unavailable on this host",
+                    ));
+                }
+                "prefer_physical"
+            }
             Egress::Interface { interface_id } => {
                 let nic = self
                     .interfaces
@@ -258,15 +303,184 @@ impl NetworkInterfaces {
         Ok(())
     }
 
-    pub(super) fn select(&self, policy: &Egress, v4: bool) -> Option<&Interface> {
-        self.interfaces.iter().find(|nic| match policy {
-            Egress::System => false,
-            Egress::PreferPhysical => {
-                nic.physical && nic.addresses.iter().any(|ip| ip.is_ipv4() == v4)
+    pub(super) fn change(&self, next: &Self, policy: &Egress) -> Change {
+        if next.waiting(policy) {
+            return Change::Unavailable;
+        }
+        if self == next {
+            return Change::Unchanged;
+        }
+        let mut change = Change::Unchanged;
+        for v4 in [true, false] {
+            let before = self.binding(policy, v4);
+            let after = next.binding(policy, v4);
+            if before.map(Interface::binding_key) != after.map(Interface::binding_key) {
+                return Change::Rebind;
             }
+            // With no binding the system chooses the route. On a bound
+            // network, ignore changes to other interfaces or their order.
+            if before.is_none() || before != after {
+                change = Change::Updated;
+            }
+        }
+        change
+    }
+
+    // A mobile network is one Android Network handle for both families.
+    // An IPv4-only Wi-Fi network must not silently send IPv6 over cellular.
+    fn mobile_network(&self, policy: CellularPolicy) -> Option<&Interface> {
+        let mut physical = self.interfaces.iter().filter(|nic| nic.physical);
+        match policy {
+            CellularPolicy::Auto => physical.next(),
+            CellularPolicy::Never => physical.find(|n| n.kind != InterfaceKind::Cellular),
+            // Android's preferred physical network is first. Preserve that
+            // order within each class, even behind a VPN.
+            CellularPolicy::Fallback => physical.min_by_key(|n| n.kind == InterfaceKind::Cellular),
+        }
+    }
+
+    pub(super) fn binding(&self, policy: &Egress, v4: bool) -> Option<&Interface> {
+        match policy {
+            Egress::System => None,
+            Egress::PreferPhysical {
+                cellular: Some(policy),
+            } => self.mobile_network(*policy),
+            Egress::PreferPhysical { cellular: None } => self
+                .interfaces
+                .iter()
+                .find(|nic| nic.physical && nic.has_family(v4)),
             Egress::Interface { interface_id } => {
-                &nic.id == interface_id && nic.addresses.iter().any(|ip| ip.is_ipv4() == v4)
+                self.interfaces.iter().find(|nic| &nic.id == interface_id)
             }
-        })
+        }
+    }
+
+    pub(super) fn select(&self, policy: &Egress, v4: bool) -> Option<&Interface> {
+        self.binding(policy, v4).filter(|nic| nic.has_family(v4))
+    }
+
+    pub(super) fn waiting(&self, policy: &Egress) -> bool {
+        policy.requires_binding() && self.binding(policy, true).is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(kind: InterfaceKind, id: u32, ip: IpAddr) -> Interface {
+        Interface {
+            id: id.to_string(),
+            name: format!("{kind:?}"),
+            kind,
+            addresses: vec![ip],
+            device: format!("nic{id}"),
+            index: id,
+            network_handle: Some(u64::from(id)),
+            networks: vec![],
+            dns: vec![],
+            multicast: true,
+            physical: true,
+        }
+    }
+
+    impl Network {
+        fn test_links(interfaces: Vec<Interface>) -> Self {
+            Self::from_interfaces(
+                &Settings::default(),
+                NetworkInterfaces {
+                    interfaces,
+                    supported_modes: vec![],
+                    supports_cellular_policy: false,
+                    scope: vec![],
+                },
+            )
+            .unwrap()
+        }
+
+        pub(crate) fn test_subnets(subnets: &[&str]) -> Self {
+            Self::test_links(
+                subnets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, subnet)| {
+                        let net = subnet.parse::<IpNet>().unwrap();
+                        let mut nic = link(InterfaceKind::Wifi, i as u32 + 1, net.addr());
+                        nic.networks.push(net);
+                        nic
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn tcp_alternates_stay_on_the_routed_interface_and_match_the_listener() {
+        let mut wifi = link(InterfaceKind::Wifi, 1, "2001:db8::1".parse().unwrap());
+        let primary = wifi.addresses[0];
+        let alternate = "2001:db8::2".parse::<IpAddr>().unwrap();
+        wifi.addresses.extend([
+            alternate,
+            "fd00::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ]);
+        wifi.networks = wifi
+            .addresses
+            .iter()
+            .map(|ip| IpNet::new(*ip, 64).unwrap())
+            .collect();
+        let cell = link(InterfaceKind::Cellular, 2, "2001:db8::3".parse().unwrap());
+        let network = Network::test_links(vec![wifi, cell]);
+
+        assert_eq!(network.ipv6_alternates(primary), [alternate]);
+        let wildcard = ["[::]:13132".parse().unwrap()];
+        let extra = SocketAddr::new(alternate, 13132);
+        assert!(network.tcp_addresses(&wildcard).contains(&extra));
+        assert_eq!(network.tcp_addresses(&[extra]), [extra]);
+        assert_eq!(network.listen_sockets(&wildcard, true).len(), 1);
+    }
+
+    #[test]
+    fn mobile_policy_uses_one_network_across_address_families_and_rank_changes() {
+        let wifi = link(InterfaceKind::Wifi, 1, "192.168.1.7".parse().unwrap());
+        let cell = link(InterfaceKind::Cellular, 2, "2001:db8::1".parse().unwrap());
+        let mut list = NetworkInterfaces {
+            interfaces: vec![wifi, cell],
+            supports_cellular_policy: true,
+            supported_modes: vec!["prefer_physical".into()],
+            scope: vec![],
+        };
+        let policy = |p| Egress::PreferPhysical { cellular: Some(p) };
+        let fallback = policy(CellularPolicy::Fallback);
+        let never = policy(CellularPolicy::Never);
+        let mut ranked = list.clone();
+        ranked.interfaces.swap(0, 1);
+        assert_eq!(list.change(&ranked, &fallback), Change::Unchanged);
+        assert_eq!(list.change(&ranked, &never), Change::Unchanged);
+        assert_eq!(
+            list.change(&ranked, &policy(CellularPolicy::Auto)),
+            Change::Rebind
+        );
+        assert_eq!(
+            ranked.binding(&fallback, false).unwrap().kind,
+            InterfaceKind::Wifi
+        );
+        assert!(ranked.select(&fallback, false).is_none());
+
+        list.interfaces[0]
+            .addresses
+            .push("2001:db8::2".parse().unwrap());
+        assert_eq!(ranked.change(&list, &fallback), Change::Updated);
+        ranked.interfaces[1].network_handle = Some(3);
+        assert_eq!(list.change(&ranked, &fallback), Change::Rebind);
+
+        list.interfaces.remove(0);
+        assert_eq!(ranked.change(&list, &fallback), Change::Rebind);
+        assert_eq!(
+            list.select(&fallback, false).unwrap().kind,
+            InterfaceKind::Cellular
+        );
+        assert_eq!(ranked.change(&list, &never), Change::Unavailable);
+        assert_eq!(list.change(&ranked, &never), Change::Rebind);
     }
 }

@@ -9,11 +9,10 @@ use clap::{
     builder::{PossibleValuesParser, TypedValueParser},
 };
 use locall_core::{
-    CoreError, CreateService, Device, EndpointInput, EntryPort, LinkMode, Pairing as PairingView,
-    PairingState, Parallelism, PortConflict, ProgramSelector, ProgramTargetMapping, Protocol,
-    ProvidedService, RemoteService, Service, ServiceRule, UpdateEntry, UseService,
+    CoreError, CreateService, Device, EndpointInput, LinkMode, Pairing as PairingView,
+    PairingState, Parallelism, ProgramSelector, ProgramTargetMapping, Protocol, ProvidedService,
+    RemoteService, Service, ServiceRule,
 };
-use locall_manage::EntryView;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -22,6 +21,7 @@ use crate::control::{Control, Options, stdin};
 
 mod adapters;
 mod connection;
+mod entry;
 pub(crate) mod interactive;
 mod invite_qr;
 mod links;
@@ -30,6 +30,8 @@ mod measurement;
 mod network;
 mod pair;
 use pair::{Pair, execute as pair};
+mod selector;
+use selector::{resolve, resolve_device, unique_label};
 mod service_update;
 mod settings;
 mod share;
@@ -56,7 +58,7 @@ pub(crate) enum ManageCommand {
     Adapter(adapters::Command),
     #[command(about = tr!("help.entry"))]
     #[command(subcommand)]
-    Entry(EntryCommand),
+    Entry(entry::Command),
     #[command(about = tr!("help.programs"))]
     Programs,
     #[command(about = tr!("help.settings"))]
@@ -133,7 +135,7 @@ pub(crate) enum ServiceCommand {
     #[command(about = tr!("help.update"))]
     #[command(
         override_usage = "locall service update <SERVICE> [OPTIONS]",
-        group(clap::ArgGroup::new("update").required(true).multiple(true).args(["name", "target", "endpoint", "web_url", "link", "parallel", "file", "adapter", "base_port"]))
+        group(clap::ArgGroup::new("update").required(true).multiple(true).args(["enabled", "name", "target", "endpoint", "web_url", "link", "parallel", "file", "adapter", "base_port"]))
     )]
     Update(service_update::Update),
     #[command(about = tr!("help.remove"))]
@@ -229,55 +231,6 @@ pub(crate) struct AddService {
 }
 
 #[derive(Subcommand)]
-pub(crate) enum EntryCommand {
-    #[command(about = tr!("help.entries"))]
-    List {
-        #[command(flatten)]
-        options: ListOptions,
-        #[arg(help = tr!("help.watchEntry"))]
-        #[arg(long)]
-        watch: bool,
-    },
-    #[command(about = tr!("help.measure"))]
-    Measure {
-        #[arg(help = tr!("help.enabledEntry"))]
-        entry: Option<String>,
-        #[arg(help = tr!("help.sustained"))]
-        #[arg(long)]
-        sustained: bool,
-    },
-    #[command(about = tr!("help.use"))]
-    #[command(
-        after_help = tr!("help.useExample")
-    )]
-    Use {
-        #[arg(help = tr!("help.deviceId"))]
-        device: Option<String>,
-        #[arg(help = tr!("help.remoteId"))]
-        service: Option<String>,
-        #[arg(help = tr!("help.single"))]
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(help = tr!("help.localPort"))]
-        #[arg(long, value_name = "ENDPOINT=PORT", value_parser = port_choice)]
-        port: Vec<EntryPort>,
-        #[command(flatten)]
-        script: adapters::ScriptApproval,
-    },
-    #[command(about = tr!("help.editEntry"))]
-    Update {
-        #[arg(help = tr!("help.entryId"))]
-        entry: String,
-        #[arg(long)]
-        port: Option<u16>,
-        #[arg(long)]
-        enabled: Option<bool>,
-    },
-    #[command(about = tr!("help.removeEntry"))]
-    Remove { entry: String },
-}
-
-#[derive(Subcommand)]
 pub(crate) enum Forwarding {
     #[command(about = tr!("help.resume"))]
     Start,
@@ -304,7 +257,7 @@ pub(crate) async fn execute(
         ManageCommand::Service(ServiceCommand::Add(args)) if args.guided() => {
             Some("locall service add --help")
         }
-        ManageCommand::Entry(EntryCommand::Use {
+        ManageCommand::Entry(entry::Command::Use {
             device, service, ..
         }) if device.is_none() || service.is_none() => Some("locall entry use --help"),
         _ => None,
@@ -338,7 +291,7 @@ async fn execute_command(
         ManageCommand::Service(command) => service(control, command, json_output).await,
         ManageCommand::Share(command) => share::execute(control, command, json_output).await,
         ManageCommand::Adapter(command) => adapters::execute(control, command, json_output).await,
-        ManageCommand::Entry(command) => entry(control, command, json_output).await,
+        ManageCommand::Entry(command) => entry::execute(control, command, json_output).await,
         ManageCommand::Device(command) => {
             let (value, message) = match command {
                 DeviceCommand::List if !json_output => return list::devices(control).await,
@@ -421,10 +374,7 @@ async fn execute_command(
                 writeln!(
                     io::stdout(),
                     "{}",
-                    tr!(
-                        "status.forwarding",
-                        state = runtime_label(&value["runtime"])
-                    )
+                    tr!("status.forwarding", state = runtime_label(&value))
                 )?;
                 return Ok(());
             }
@@ -454,10 +404,6 @@ async fn execute_command(
             show(result, json_output, &[], tr!("auth.updated"))
         }
     }
-}
-
-fn unique_label(id: &str) -> &str {
-    id.get(..8).unwrap_or(id)
 }
 
 fn link_parser() -> impl TypedValueParser<Value = LinkMode> {
@@ -693,120 +639,6 @@ impl AddService {
     }
 }
 
-async fn entry(control: &Control, command: EntryCommand, json_output: bool) -> Result<()> {
-    let (value, message) = match command {
-        EntryCommand::List { options, watch } => {
-            return list::entries(control, &options, watch, json_output).await;
-        }
-        EntryCommand::Measure { entry, sustained } => {
-            return measurement::entry(control, entry.as_deref(), sustained, json_output).await;
-        }
-        EntryCommand::Use {
-            device,
-            service,
-            endpoint,
-            port,
-            script,
-        } => {
-            let peer = match device {
-                Some(device) => device_id(control, &device).await?,
-                None => {
-                    let Some(interactive::DeviceChoice::Paired(device)) =
-                        interactive::choose_device(control, interactive::DevicePurpose::Receive)
-                            .await?
-                    else {
-                        return Ok(());
-                    };
-                    device.peer_id
-                }
-            };
-            let services = remote_services(control, Some(&peer), true).await?;
-            let service = match service {
-                Some(service) => resolve(&services, &service, |item| &item.id, |item| &item.name)?
-                    .id
-                    .clone(),
-                None => {
-                    let Some(id) = interactive::choose_service(&services)? else {
-                        return Ok(());
-                    };
-                    id
-                }
-            };
-            let selected = services
-                .iter()
-                .find(|s| s.id == service)
-                .context(tr!("entry.missing"))?;
-            if selected.adapter.is_some() && (endpoint.is_some() || !port.is_empty()) {
-                bail!(tr!("entry.appGroup"));
-            }
-            if !script.prepare(control, selected, json_output).await? {
-                return Ok(());
-            }
-            let mut request = UseService {
-                peer_id: peer,
-                service_id: service,
-                endpoint_id: endpoint,
-                ports: port,
-            };
-            let retry = format!(
-                "locall entry use {} {}",
-                unique_label(&request.peer_id),
-                unique_label(&request.service_id)
-            );
-            loop {
-                let value = control.send(Method::POST, &["entries"], &request).await?;
-                let Some(ports) = entry_result(control, value, json_output, &retry)? else {
-                    return Ok(());
-                };
-                request.ports = ports;
-            }
-        }
-        EntryCommand::Update {
-            entry,
-            port,
-            enabled,
-        } => {
-            if port.is_none() && enabled.is_none() {
-                bail!(tr!("entry.arguments"));
-            }
-            let view = find_entry(control, &entry).await?;
-            let message = match (&view.adapter_id, enabled) {
-                (Some(_), Some(true)) => tr!("entry.enabled"),
-                (Some(_), Some(false)) => tr!("entry.paused"),
-                _ => "",
-            };
-            (
-                control
-                    .send(
-                        Method::PATCH,
-                        &["entries", &view.entry.id],
-                        &UpdateEntry { port, enabled },
-                    )
-                    .await?,
-                message,
-            )
-        }
-        EntryCommand::Remove { entry } => {
-            let view = find_entry(control, &entry).await?;
-            (
-                control
-                    .send(Method::DELETE, &["entries", &view.entry.id], &())
-                    .await?,
-                if view.adapter_id.is_some() {
-                    tr!("entry.removedGroup")
-                } else {
-                    tr!("entry.removed")
-                },
-            )
-        }
-    };
-    if json_output || !message.is_empty() {
-        show(value, json_output, &[], message)
-    } else {
-        list::saved_entries(control, &[serde_json::from_value(value)?])
-    }
-}
-
 async fn remote_services(
     control: &Control,
     peer: Option<&str>,
@@ -822,74 +654,6 @@ async fn remote_services(
     control.query(&["remote-services"], &query).await
 }
 
-fn entry_result(
-    control: &Control,
-    value: Value,
-    json_output: bool,
-    retry: &str,
-) -> Result<Option<Vec<EntryPort>>> {
-    let conflicts: Vec<PortConflict> = serde_json::from_value(value["conflicts"].clone())?;
-    if json_output {
-        show(value, true, &[], "")?;
-    } else if conflicts.is_empty()
-        || value["entries"]
-            .as_array()
-            .is_some_and(|entries| !entries.is_empty())
-    {
-        let entries: Vec<EntryView> = serde_json::from_value(value["entries"].clone())?;
-        list::saved_entries(control, &entries)?;
-    }
-    if conflicts.is_empty() {
-        return Ok(None);
-    }
-    if !interactive::available(json_output) {
-        if !json_output {
-            output_conflicts(&conflicts, Some(retry))?;
-        }
-        bail!(CoreError::new("PORT_IN_USE", tr!("entry.partial")));
-    }
-    match interactive::suggested_ports(&conflicts)? {
-        Some(ports) => Ok(Some(ports)),
-        None => bail!(CoreError::new("PORT_IN_USE", tr!("entry.cancelled"))),
-    }
-}
-
-fn output_conflicts(conflicts: &[PortConflict], retry: Option<&str>) -> Result<()> {
-    let mut output = io::stderr().lock();
-    for conflict in conflicts {
-        let name = conflict.name.as_deref().unwrap_or(tr!("common.entry"));
-        writeln!(
-            output,
-            "{}",
-            tr!(
-                "entry.portBusy",
-                name = name,
-                port = conflict.port,
-                suggested = conflict.suggested_port
-            )
-        )?;
-    }
-    if let Some(command) = retry {
-        let flags = conflicts
-            .iter()
-            .map(|conflict| {
-                format!(
-                    "--port {}={}",
-                    conflict.endpoint_id, conflict.suggested_port
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        writeln!(output, "{command} {flags}")?;
-    }
-    Ok(())
-}
-
-async fn find_entry(control: &Control, id: &str) -> Result<EntryView> {
-    let entries: Vec<EntryView> = control.get(&["entries"]).await?;
-    resolve(&entries, id, |view| &view.entry.id, |view| &view.entry.id).cloned()
-}
-
 async fn device_id(control: &Control, identifier: &str) -> Result<String> {
     Ok(find_device(control, identifier).await?.peer_id)
 }
@@ -897,15 +661,6 @@ async fn device_id(control: &Control, identifier: &str) -> Result<String> {
 async fn find_device(control: &Control, identifier: &str) -> Result<Device> {
     let devices: Vec<Device> = control.get(&["devices"]).await?;
     resolve_device(&devices, identifier).cloned()
-}
-
-fn resolve_device<'a>(devices: &'a [Device], identifier: &str) -> Result<&'a Device> {
-    resolve(
-        devices,
-        identifier,
-        |device| &device.peer_id,
-        |device| &device.name,
-    )
 }
 
 async fn service_id(control: &Control, identifier: &str) -> Result<String> {
@@ -923,53 +678,11 @@ async fn find_service(control: &Control, identifier: &str) -> Result<ProvidedSer
     .cloned()
 }
 
-fn resolve<'a, T>(
-    items: &'a [T],
-    identifier: &str,
-    id: impl Fn(&T) -> &str,
-    name: impl Fn(&T) -> &str,
-) -> Result<&'a T> {
-    if let Some(item) = items.iter().find(|item| id(item) == identifier) {
-        return Ok(item);
-    }
-    let candidates: Vec<_> = items
-        .iter()
-        .filter(|item| {
-            name(item) == identifier || (identifier.len() >= 8 && id(item).starts_with(identifier))
-        })
-        .collect();
-    match candidates.as_slice() {
-        [item] => Ok(*item),
-        [] => bail!(tr!("error.notFound", identifier = identifier)),
-        items => bail!(tr!(
-            "error.ambiguous",
-            identifier = identifier,
-            choices = items
-                .iter()
-                .map(|item| format!("{}  {}", name(item), id(item)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )),
-    }
-}
-
 fn key_value(value: &str) -> Result<(&str, &str)> {
     value
         .split_once('=')
         .filter(|(key, value)| !key.is_empty() && !value.is_empty())
         .context(tr!("error.keyValue"))
-}
-
-fn port_choice(value: &str) -> Result<EntryPort> {
-    let (endpoint_id, port) = key_value(value)?;
-    let port: u16 = port.parse().context(tr!("error.port"))?;
-    if port == 0 {
-        bail!(tr!("error.port"));
-    }
-    Ok(EntryPort {
-        endpoint_id: endpoint_id.into(),
-        port,
-    })
 }
 
 fn target_mapping(value: &str) -> Result<ProgramTargetMapping> {
@@ -1027,12 +740,31 @@ fn print_row(row: &Value, fields: &[&str]) -> io::Result<()> {
     writeln!(io::stdout(), "{}", columns.join("  "))
 }
 
-pub(crate) fn runtime_label(state: &Value) -> &str {
-    match state.as_str() {
+pub(crate) fn runtime_label(node: &Value) -> String {
+    let label = match node["runtime"].as_str() {
         Some("running") => tr!("status.running"),
+        Some("waiting") => tr!("status.waiting"),
         Some("starting") => tr!("status.starting"),
         Some("stopping") => tr!("status.stopping"),
         Some("failed") => tr!("status.failed"),
         _ => tr!("status.stopped"),
+    };
+    match node
+        .get("mobile_network")
+        .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+    {
+        Some(kind) => format!("{label} · {}", network::kind(kind)),
+        None => label.to_owned(),
+    }
+}
+
+#[test]
+fn service_switches_are_standalone_edits() {
+    use clap::Parser;
+    for args in [
+        "locall service update Docs --enabled false",
+        "locall entry update 12345678 --service-enabled true",
+    ] {
+        crate::Cli::try_parse_from(args.split_whitespace()).unwrap();
     }
 }

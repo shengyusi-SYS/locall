@@ -10,7 +10,7 @@ trap 'rm -rf -- "$work"' EXIT
 staging="$work/root"
 
 app="$staging/Applications/Locall.app"
-bash "$script_dir/desktop.sh" package '' "$app"
+bash "$script_dir/desktop.sh" package "$version" "$app"
 install -m 755 "$payload/locall" "$app/Contents/MacOS/locall"
 cp -R "$payload/dist" "$payload/third-party" "$app/Contents/Resources/"
 cp "$payload"/LICENSE-* "$payload/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"

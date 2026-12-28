@@ -1,5 +1,5 @@
 use crate::{
-    AppState,
+    AppState, EntryAccess, EntryView,
     api::{ApiJson, UsedServiceView},
     http_error::ApiError,
 };
@@ -9,8 +9,8 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
-use locall_core::{CreateShareLink, CreatedShareLink, EntryPort, ShareLink, ShareOffer};
-use serde::Deserialize;
+use locall_core::{CreateShareLink, CreatedShareLink, EntryPort, Node, ShareLink, ShareOffer};
+use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -61,14 +61,47 @@ async fn create(
     Ok(Json(state.node.create_share_link(input).await?))
 }
 
-#[utoipa::path(post, path = "/api/v1/share-links/preview", request_body = SharePreview, responses((status = 200, body = ShareOffer)))]
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ShareOfferView {
+    #[serde(flatten)]
+    pub offer: ShareOffer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_entry: Option<EntryView>,
+}
+
+async fn ready_entry(node: &Node, offer: &ShareOffer) -> locall_core::Result<Option<EntryView>> {
+    let service = &offer.service;
+    let [endpoint] = service.endpoints.as_slice() else {
+        return Ok(None);
+    };
+    if !offer.already_authorized || service.adapter.is_some() {
+        return Ok(None);
+    }
+    let Some(entry) = node.entries().await?.into_iter().find(|entry| {
+        entry.peer_id == service.peer_id
+            && entry.service_id == service.id
+            && entry.endpoint_id == endpoint.id
+            && entry.protocol == endpoint.protocol
+    }) else {
+        return Ok(None);
+    };
+    let view = EntryView::new(
+        entry,
+        &node.snapshot().await?,
+        Some(service),
+        Some(&offer.provider_name),
+    );
+    Ok((view.access == EntryAccess::Ready).then_some(view))
+}
+
+#[utoipa::path(post, path = "/api/v1/share-links/preview", request_body = SharePreview, responses((status = 200, body = ShareOfferView)))]
 async fn preview(
     State(state): State<AppState>,
     ApiJson(input): ApiJson<SharePreview>,
-) -> Result<Json<ShareOffer>, ApiError> {
-    Ok(Json(
-        state.node.preview_share_link(&input.invitation).await?,
-    ))
+) -> Result<Json<ShareOfferView>, ApiError> {
+    let offer = state.node.preview_share_link(&input.invitation).await?;
+    let ready_entry = ready_entry(&state.node, &offer).await?;
+    Ok(Json(ShareOfferView { offer, ready_entry }))
 }
 
 #[utoipa::path(post, path = "/api/v1/share-links/claim", request_body = ShareRequest, responses((status = 200, body = UsedServiceView)))]

@@ -2,7 +2,7 @@
 use anyhow::Result;
 use locall_core::{ConnectionPath, LinkMode, PathAction, PathStrategy, ServicePaths};
 
-use super::paths;
+use super::paths::{self, Selection};
 use crate::cli::{Control, interactive::select};
 
 pub(super) async fn run(control: &Control) -> Result<()> {
@@ -28,10 +28,7 @@ pub(super) async fn run(control: &Control) -> Result<()> {
     };
     let session = &item.routing.session;
     if let Some(path_id) = paths::apply(control, session, action, false).await? {
-        let mut options = vec![tr!("links.keep"), tr!("links.switch")];
-        if item.routing.mode != LinkMode::Tcp {
-            options.push(tr!("links.pin"));
-        }
+        let options = [tr!("links.keep"), tr!("links.switch"), tr!("links.pin")];
         let next = match select(tr!("links.afterCheck"), &options, |label| (*label).into())? {
             Some(1) => PathAction::Select { path_id },
             Some(2) => PathAction::Pin { path_id },
@@ -48,8 +45,7 @@ fn action(item: &ServicePaths) -> Result<Option<PathAction>> {
         Switch,
         Pin,
         Prefer,
-        Auto,
-        Optimize,
+        Apply(PathAction),
     }
     let routing = &item.routing;
     let pref = &routing.preference;
@@ -58,13 +54,18 @@ fn action(item: &ServicePaths) -> Result<Option<PathAction>> {
     if selectable().any(|p| !p.selected) {
         choices.push((tr!("links.switch"), Choice::Switch));
     }
-    if pref.pinned.is_some() || pref.temporary.is_some() {
-        choices.push((tr!("links.auto"), Choice::Auto));
-    } else if routing.mode == LinkMode::Auto || selectable().count() > 1 {
-        choices.push((tr!("links.optimize"), Choice::Optimize));
+    match paths::selection(item) {
+        Selection::Manual => choices.push((tr!("links.auto"), Choice::Apply(PathAction::Auto))),
+        Selection::Trial(id) => choices.push((
+            tr!("monitor.keepTrial"),
+            Choice::Apply(PathAction::Select { path_id: id.into() }),
+        )),
+        Selection::Automatic if routing.mode == LinkMode::Auto || selectable().count() > 1 => {
+            choices.push((tr!("links.optimize"), Choice::Apply(PathAction::Optimize)));
+        }
+        Selection::Automatic => {}
     }
-    if routing.mode != LinkMode::Tcp && selectable().any(|p| pref.pinned_id.as_ref() != Some(&p.id))
-    {
+    if selectable().any(|p| pref.pinned_id.as_ref() != Some(&p.id)) {
         choices.push((tr!("links.pin"), Choice::Pin));
     }
     if routing.mode == LinkMode::Auto {
@@ -73,10 +74,9 @@ fn action(item: &ServicePaths) -> Result<Option<PathAction>> {
     let Some(index) = select(tr!("links.choose"), &choices, |(label, _)| (*label).into())? else {
         return Ok(None);
     };
-    let (label, choice) = &choices[index];
+    let (label, choice) = choices.swap_remove(index);
     match choice {
-        Choice::Auto => Ok(Some(PathAction::Auto)),
-        Choice::Optimize => Ok(Some(PathAction::Optimize)),
+        Choice::Apply(action) => Ok(Some(action)),
         Choice::Prefer => {
             let mut options = [
                 PathStrategy::Latency,

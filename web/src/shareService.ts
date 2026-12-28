@@ -1,6 +1,6 @@
 import { queryOptions, skipToken, type QueryClient } from '@tanstack/react-query';
-import { ApiError, api, read } from './api/client';
-import { entriesQuery, nodeQuery, servicesQuery, startForwarding } from './api/queries';
+import { api, read } from './api/client';
+import { nodeQuery, replaceSnapshot, servicesQuery, startForwarding } from './api/queries';
 import type { components } from './api/schema';
 import type { Device, ProvidedService, Service } from './api/types';
 
@@ -8,7 +8,8 @@ type ServiceInput = components['schemas']['CreateService'];
 
 export async function createService(client: QueryClient, body: ServiceInput) {
   const saved = await read(api.POST('/api/v1/services', { body }));
-  client.setQueryData(servicesQuery.queryKey, (items) => [...(items ?? []), { ...saved, shared_with: [] }]);
+  await replaceSnapshot(client, servicesQuery.queryKey, (items = []) => items.some((item) => item.id === saved.id)
+    ? items : [...items, { ...saved, shared_with: [] }]);
   return saved;
 }
 
@@ -97,32 +98,4 @@ export async function shareService(client: QueryClient, service: Service, pendin
   });
   recordGrants(client, service, pending, result.failed);
   return result;
-}
-
-export type JoinInput = components['schemas']['UseService'] & { invitation?: string };
-
-export async function joinService(client: QueryClient, { peer_id, service_id, endpoint_id, ports, invitation }: JoinInput) {
-  await startForwarding(client);
-  const response = invitation
-    ? api.POST('/api/v1/share-links/claim', { body: { invitation, ports } })
-    : api.POST('/api/v1/entries', { body: { peer_id, service_id, endpoint_id, ports } });
-  let result: components['schemas']['UsedServiceView'];
-  try {
-    result = await read(response);
-  } catch (error) {
-    if (error instanceof ApiError && error.detail.code === 'ADAPTER_APPROVAL_REQUIRED') return { status: 'approval' } as const;
-    throw error;
-  }
-  const { entries, conflicts } = result;
-  if (entries.length) {
-    const primary = entries.find((entry) => entry.adapter_id && entry.primary);
-    client.setQueryData(entriesQuery.queryKey, (items) => [
-      ...(items ?? []).filter((item) => primary
-        ? item.peer_id !== primary.peer_id || item.service_id !== primary.service_id
-        : !entries.some((entry) => entry.id === item.id)),
-      ...entries,
-    ]);
-  }
-  // A program can be shared before it starts listening on its first port.
-  return conflicts.length ? { status: 'conflict', conflicts } as const : { status: 'joined', entries } as const;
 }

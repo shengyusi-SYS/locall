@@ -3,7 +3,27 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
-use std::path::Path;
+use std::{
+    fs::OpenOptions,
+    path::{Path, PathBuf},
+};
+
+pub fn database_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("locall.sqlite3")
+}
+
+/// Callers choose exclusive creation, replacement or locking. Only newly created
+/// files receive this mode. Existing identities are still checked when opened.
+pub fn private_write_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
 
 pub async fn open(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new()

@@ -2,6 +2,7 @@
 AppId=Locall
 AppName=Locall
 AppVersion={#PackageVersion}
+VersionInfoVersion={#NumericVersion}
 DefaultDirName={localappdata}\Programs\Locall
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

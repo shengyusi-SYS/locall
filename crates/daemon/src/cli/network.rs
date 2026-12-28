@@ -2,19 +2,29 @@
 use std::io::{self, Write};
 
 use anyhow::Result;
-use locall_core::{Egress, InterfaceKind, LocalEgress, NetworkInterfaces};
+use locall_core::{CellularPolicy, Egress, InterfaceKind, LocalEgress, NetworkInterfaces};
 
 use super::{Control, show, table::table};
 
 pub(super) fn policy(egress: &Egress) -> String {
     match egress {
         Egress::System => tr!("network.system").to_owned(),
-        Egress::PreferPhysical => tr!("network.physical").to_owned(),
+        Egress::PreferPhysical { cellular: None } => tr!("network.physical").to_owned(),
+        Egress::PreferPhysical {
+            cellular: Some(mode),
+        } => {
+            let usage = match mode {
+                CellularPolicy::Fallback => tr!("network.fallback"),
+                CellularPolicy::Never => tr!("network.never"),
+                CellularPolicy::Auto => tr!("network.auto"),
+            };
+            format!("{} · {usage}", tr!("network.physical"))
+        }
         Egress::Interface { interface_id } => interface_id.clone(),
     }
 }
 
-fn kind(value: InterfaceKind) -> &'static str {
+pub(super) fn kind(value: InterfaceKind) -> &'static str {
     match value {
         InterfaceKind::Ethernet => tr!("network.ethernet"),
         InterfaceKind::Wifi => "Wi-Fi",
@@ -44,21 +54,7 @@ pub(super) fn local(exit: &LocalEgress) -> String {
     text
 }
 
-pub(super) fn physical(policy: Option<&Egress>, network: &NetworkInterfaces) -> bool {
-    match policy {
-        Some(Egress::PreferPhysical) => true,
-        Some(Egress::Interface { interface_id }) => network.interfaces.iter().any(|nic| {
-            &nic.id == interface_id
-                && matches!(
-                    nic.kind,
-                    InterfaceKind::Wifi | InterfaceKind::Ethernet | InterfaceKind::Cellular
-                )
-        }),
-        _ => false,
-    }
-}
-
-pub(super) fn scope(network: &NetworkInterfaces) -> String {
+fn scope(network: &NetworkInterfaces) -> String {
     let scope = network
         .scope
         .iter()
@@ -94,6 +90,9 @@ pub(super) async fn interfaces(control: &Control, json: bool) -> Result<()> {
         })
         .collect::<Vec<_>>();
     writeln!(output, "{}  {}", tr!("network.egress"), modes.join(" · "))?;
+    if network.supports_cellular_policy {
+        writeln!(output, "{}", tr!("network.cellularControl"))?;
+    }
     writeln!(output, "{}", scope(&network))?;
     let rows = network.interfaces.into_iter().map(|interface| {
         let addresses = interface

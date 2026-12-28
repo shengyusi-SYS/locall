@@ -20,6 +20,8 @@ use std::{
 pub(crate) struct Update {
     #[arg(help = tr!("help.serviceId"))]
     service: String,
+    #[arg(long, conflicts_with = "file", help = tr!("help.serviceEnabled"))]
+    enabled: Option<bool>,
     #[arg(help = tr!("help.newName"))]
     #[arg(long, conflicts_with = "file")]
     name: Option<String>,
@@ -59,6 +61,7 @@ impl Update {
     pub(super) async fn execute(self, control: &Control, json_output: bool) -> Result<()> {
         let Self {
             service,
+            enabled,
             name,
             target,
             endpoint,
@@ -123,6 +126,7 @@ impl Update {
                     None
                 };
                 UpdateService {
+                    enabled,
                     name,
                     rule,
                     link_mode: link,
@@ -195,6 +199,17 @@ fn print_change(
             service.name,
             policy_label(service.link_mode, service.parallel)
         )?;
+        if current.enabled != change.service.enabled {
+            writeln!(
+                out,
+                "  {}",
+                if service.enabled {
+                    tr!("common.on")
+                } else {
+                    tr!("common.off")
+                }
+            )?;
+        }
         if let Some(binding) = &service.adapter
             && let Some(p) = packages.iter().find(|p| p.digest == binding.digest)
         {

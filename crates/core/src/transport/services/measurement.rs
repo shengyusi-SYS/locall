@@ -302,8 +302,9 @@ impl Session {
         let mut path = self.path.subscribe();
         tokio::select! {
             _ = self.connection.closed() => peer_error("service connection closed"),
-            _ = path.wait_for(|route| route.as_ref().is_none_or(|r|
-                r.id != initial.id || !r.same_exit(&initial.exit) || !initial.members.iter().all(|id|r.members.contains(id)))) => path_changed(),
+            _ = path.wait_for(|route| route.as_ref().is_none_or(|r| {
+                !r.same_primary(initial) || !initial.members.iter().all(|id| r.members.contains(id))
+            })) => path_changed(),
         }
     }
 

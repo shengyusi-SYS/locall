@@ -5,14 +5,14 @@ import { Accordion, Anchor, Button, Group, Stack, Text, Title } from '@mantine/c
 import { notifications } from '@mantine/notifications';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, ApiError, errorText, read } from '../api/client';
+import { api, businessErrorText, read } from '../api/client';
 import { nodeQuery } from '../api/queries';
 import type { PeerConnection, ServiceConnection } from '../api/types';
 import { controlRequestError } from '../deviceNames';
 import { formats, t } from '../i18n';
-import { monitorUrl, type ServiceLink } from '../linkMonitor';
+import { monitorUrl, sampleInterval, type ServiceLink } from '../linkMonitor';
 import { serviceUrl } from '../serviceCatalog';
-import { activeFlows, entryPresentation, formatLatency, modeLabel, serviceConnectionLabel } from '../servicePresentation';
+import { activeFlows, disabledLabel, entryPresentation, formatLatency, modeLabel, serviceConnectionLabel } from '../servicePresentation';
 import { ConnectionMeasurement } from './ConnectionMeasurement';
 import type { StationFocus } from './StationList';
 import { PathOptions } from './PathOptions';
@@ -22,6 +22,8 @@ import { ErrorNotice, LoadingRows, ObjectError, useCommand } from './shared';
 const LinkTimeline = lazy(() => import('./LinkTimeline'));
 
 export function serviceStatus(service: ServiceLink) {
+  const disabled = disabledLabel(service.entry?.service_enabled ?? service.enabled, service.entry?.provider_enabled);
+  if (disabled) return disabled;
   if (service.entry && !service.connection?.active_flows) {
     const { issue, usable } = entryPresentation(service.entry, { runtime: 'running' });
     if (!usable && issue && (service.entry.status !== 'listening' || !service.connection)) return issue;
@@ -34,7 +36,7 @@ function LastAccess({ attempt, name }: { attempt: NonNullable<ServiceConnection[
   const at = formats.access(attempt.at);
   return <Text size="xs" c={attempt.error ? 'orange' : 'dimmed'}>
     {[name, attempt.error ? t('monitor.accessFailed', { time: at }) : t('stats.last', { time: at }),
-      attempt.error && errorText(new ApiError(0, attempt.error))].filter(Boolean).join(' · ')}
+      attempt.error && businessErrorText(attempt.error)].filter(Boolean).join(' · ')}
   </Text>;
 }
 
@@ -60,16 +62,13 @@ export function LinkPaths({ service, peer, control, endpointName, inspect }: {
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const running = useQuery(nodeQuery).data?.runtime === 'running';
+  const node = useQuery(nodeQuery);
+  const running = node.data?.runtime === 'running';
   const connection = service?.connection;
   const entry = service?.entry;
   const monitor = !!inspect;
   const details = service && serviceUrl(peer, service.id, service.direction);
   const delayed = !service && control?.state === 'degraded';
-  const status = service ? serviceStatus(service) : delayed ? controlRequestError(control.last_error?.code)
-    : control?.directory_ready ? t('monitor.responded') + ' · ' + t('monitor.directory') : t('monitor.noDirectory');
-  const retry = entry?.enabled && entry.status === 'listening' && connection?.state !== 'connected'
-    && (monitor || !entryPresentation(entry, { runtime: 'running' }).action);
   const connect = useCommand((entry_id: string) => read(api.POST('/api/v1/entries/{entry_id}/connect', {
     params: { path: { entry_id } },
   })), () => notifications.show({ message: t('monitor.connected') }));
@@ -77,9 +76,16 @@ export function LinkPaths({ service, peer, control, endpointName, inspect }: {
   const history = useQuery({
     queryKey: ['link-history', query], enabled: running, gcTime: 0, staleTime: 0,
     queryFn: () => read(api.GET('/api/v1/links/history', { params: { query } })),
-    refetchInterval: 5000,
+    refetchInterval: activeFlows(connection) ? sampleInterval : 5000,
   });
   if (!running) return null;
+  // Opening an entry can establish a path between the node and history snapshots.
+  const justConnected = service && connection?.state !== 'connected' && history.dataUpdatedAt >= node.dataUpdatedAt
+    && history.data?.open_paths.some((path) => path.selected);
+  const status = service ? serviceStatus(service) : delayed ? controlRequestError(control.last_error?.code)
+    : control?.directory_ready ? t('monitor.responded') + ' · ' + t('monitor.directory') : t('monitor.noDirectory');
+  const retry = entry?.enabled && entry.status === 'listening' && !justConnected && (!connection || connection.state === 'disconnected')
+    && (monitor || !entryPresentation(entry, { runtime: 'running' }).action);
   const idle = service ? connection?.idle_released_at : control?.idle_released_at;
   const inspectStation = inspect ?? ((focus: StationFocus) => {
     const url = monitorUrl(peer, service && { direction: service.direction, service_id: service.id });
@@ -94,9 +100,9 @@ export function LinkPaths({ service, peer, control, endpointName, inspect }: {
     <Stack gap={4}>
       <Group justify="space-between" gap="xs">
         <Text size="sm" c={activeFlows(connection) ? 'teal' : delayed ? 'orange' : 'dimmed'}>
-          {idle != null ? t('monitor.releasedAt', { time: formats.time(idle) }) : status}
+          {justConnected ? t('link.connected') : idle != null ? t('monitor.releasedAt', { time: formats.time(idle) }) : status}
         </Text>
-        {retry && <Button variant="light" size="compact-sm" loading={connect.isPending} disabled={connection?.state === 'connecting'}
+        {retry && <Button variant="light" size="compact-sm" loading={connect.isPending}
           title={t('monitor.serviceOnly')} onClick={() => connect.mutate(entry.id)}>{t('monitor.retry')}</Button>}
       </Group>
       {mode && <Text size="xs" c="dimmed">{service?.direction === 'outgoing' ? t('monitor.restricted', { mode }) : mode}</Text>}

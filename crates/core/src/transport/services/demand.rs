@@ -100,7 +100,7 @@ impl Wait {
 }
 
 pub(super) struct Writer<'a, W> {
-    pub(super) inner: W,
+    inner: W,
     wait: &'a Wait,
     pending: bool,
 }

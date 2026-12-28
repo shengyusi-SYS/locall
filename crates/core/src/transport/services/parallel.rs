@@ -5,7 +5,7 @@ use std::{io, sync::Arc};
 
 use iroh::{
     TransportAddr,
-    endpoint::{Connection, LocalTransportAddr, PathId, RecvStream, SendStream, Side},
+    endpoint::{Connection, PathId, RecvStream, SendStream, Side},
 };
 use tokio::{
     sync::oneshot,
@@ -28,9 +28,7 @@ enum PortUse<'a> {
 
 impl Route {
     fn still_primary(&self, route: &Option<Route>) -> bool {
-        route
-            .as_ref()
-            .is_some_and(|r| r.id == self.id && r.same_exit(&self.exit))
+        route.as_ref().is_some_and(|r| r.same_primary(self))
     }
 }
 
@@ -107,21 +105,11 @@ impl TransportRuntime {
     fn udp_port(&self, session: &Session, primary: PathId) -> io::Result<Port> {
         let paths = session.connection.paths();
         let path = paths.get(primary).ok_or(io::ErrorKind::NotConnected)?;
-        let (source, remote) = match path.remote_addr() {
-            TransportAddr::Ip(remote) => (
-                match path.local_addr() {
-                    LocalTransportAddr::Ip(ip) => *ip,
-                    _ => None,
-                },
-                *remote,
-            ),
-            TransportAddr::Custom(addr) => {
-                let socket = self.carrier.path(addr).ok_or(io::ErrorKind::NotConnected)?;
-                (Some(socket.local_addr.ip()), socket.peer_addr)
-            }
-            _ => return Err(io::ErrorKind::AddrNotAvailable.into()),
-        };
-        let socket = self.network.parallel_udp(source, remote)?;
+        let candidate = session
+            .candidate(&path)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let direct = candidate.direct().ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let socket = self.network.parallel_udp(direct.local, direct.peer)?;
         let path = SocketPath::udp(&socket)?;
         let pump = Box::pin(self.carrier.attach(&path, Socket::Udp(socket), None)?);
         // Keep direct validation available even when the peer has no QNT support.
@@ -253,7 +241,7 @@ impl TransportRuntime {
         }
         let conn = &session.connection;
         let port = Handshake::parallel(self, conn, node, id)?
-            .answer(offer, channel)
+            .answer((offer.0.into(), offer.1), channel)
             .await?;
         self.drive_port(conn, port, async |path| {
             let mut paths = conn.paths_stream();
@@ -290,10 +278,7 @@ impl TransportRuntime {
 
 async fn open_port(conn: &Connection, path: &SocketPath) -> io::Result<PathId> {
     let mut paths = conn.paths_stream();
-    let id = conn
-        .open_custom_path(path.local.clone(), path.remote.clone())
-        .await
-        .map_err(io::Error::other)?;
+    let id = path.open(conn).await.map_err(io::Error::other)?;
     paths
         .wait_any(|p| p.id() == id)
         .await

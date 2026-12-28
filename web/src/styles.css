@@ -131,6 +131,7 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
 .node-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; font-size: 14px; font-weight: 600; }
 .node-status { display: flex; align-items: center; justify-content: flex-end; gap: 6px; color: var(--mantine-color-dimmed); font-size: 12px; }
 .node-status[data-state="running"] { color: var(--mantine-color-teal-text); }
+.node-status[data-state="waiting"] { color: var(--mantine-color-orange-text); }
 .node-status[data-state="failed"] { color: var(--mantine-color-red-text); }
 .node-icon { display: none; }
 
@@ -172,17 +173,19 @@ button, a, input, textarea { -webkit-tap-highlight-color: transparent; }
 .setting-switch .mantine-Switch-description { font-size: 13px; margin-top: 4px; }
 .setting-switch .mantine-Switch-track { flex-shrink: 0; }
 
+.inline-details > summary { cursor: pointer; display: flex; align-items: center; gap: 4px; min-height: var(--control-height); }
+.inline-details > summary::-webkit-details-marker { display: none; }
+.inline-details > summary svg { color: var(--mantine-color-dimmed); flex-shrink: 0; }
+.inline-details[open] > summary svg { transform: rotate(90deg); }
+.inline-details > summary:hover { color: var(--accent); }
+
 /* Invitations and focused forms */
 .pairing-panel { padding: 24px; }
 .pairing-panel .empty-state { padding: 24px 0 8px; }
-.pair-id > summary { cursor: pointer; display: flex; align-items: center; gap: 4px; min-height: var(--control-height); white-space: nowrap; }
-.pair-id > summary::-webkit-details-marker { display: none; }
-.pair-id > summary svg { color: var(--mantine-color-dimmed); }
-.pair-id[open] > summary svg { transform: rotate(90deg); }
+.pair-id > summary { white-space: nowrap; }
 .pair-window .pair-id { flex: 0 1 auto; min-width: min-content; }
 .pair-window .pair-id[open] { width: 100%; min-width: 0; }
 .pair-window .mono { font-size: var(--mantine-font-size-xs); }
-.pair-id > summary:hover { color: var(--accent); }
 .nearby-row { background: var(--surface-muted); border-radius: 12px; padding: 8px 12px; }
 .qr-wrap { padding: 16px; background: #fff; border-radius: 12px; width: fit-content; max-width: 100%; margin-inline: auto; }
 .qr-wrap svg { display: block; width: 100%; max-width: 220px; height: auto; }

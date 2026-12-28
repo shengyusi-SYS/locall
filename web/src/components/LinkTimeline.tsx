@@ -15,7 +15,7 @@ export default function LinkTimeline({ history }: { history: LinkHistory }) {
   const { now } = history;
   const { start, points, events, count, median, p95, sent, lost, loss } = historyWindow(history, Number(minutes));
   const showRates = points.some((point) => point.sent || point.received);
-  const changes = events.filter(({ changed }) => changed);
+  const changes = events.filter(({ sample }) => sample.change === 'path');
   const common: Omit<LineChartProps, 'series'> = {
     data: points, dataKey: 'at', curveType: 'linear', connectNulls: false, withDots: count < 20,
     strokeWidth: 2, tickLine: 'none', gridAxis: 'y', withXAxis: false, withYAxis: true,

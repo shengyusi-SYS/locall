@@ -6,7 +6,7 @@ import { IconChevronRight, IconRadar } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { api, read } from '../api/client';
-import { startForwarding } from '../api/queries';
+import { replaceSnapshot, startForwarding } from '../api/queries';
 import type { components } from '../api/schema';
 import { formats } from '../i18n';
 import { CopyValue, ErrorNotice, shortId } from './shared';
@@ -15,7 +15,7 @@ const windowKey = ['pairing-window'];
 
 function DeviceId({ id, local = false }: { id: string; local?: boolean }) {
   const { t } = useTranslation();
-  return <details className="pair-id row-content">
+  return <details className="pair-id inline-details row-content">
     <summary><IconChevronRight size={15} stroke={1.7} />{local && <Text component="span" size="xs" c="dimmed">{t('common.local')} · </Text>}
       <Text component="span" className="mono" size="sm">{shortId(id)}</Text>
     </summary>
@@ -40,7 +40,7 @@ export function NearbyPairing({ id, running, disabled, connect, pending }: {
       if (!current?.expires_at) return current;
       return read(api.DELETE('/api/v1/pairings/window', { keepalive: true }));
     },
-    onSuccess: (value) => client.setQueryData(windowKey, value),
+    onSuccess: (value) => replaceSnapshot(client, windowKey, value),
   });
   const start = useMutation({ mutationFn: () => startForwarding(client) });
   useEffect(() => {

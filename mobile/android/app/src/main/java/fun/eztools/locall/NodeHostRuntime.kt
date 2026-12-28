@@ -11,7 +11,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import uniffi.locall_mobile.HostInfo
-import uniffi.locall_mobile.HostNetwork
 import uniffi.locall_mobile.MobileHost
 
 /** Process-owned Rust handle. A WebView/Activity never closes or replaces it. */
@@ -33,20 +32,17 @@ internal object NodeHostRuntime {
         return MobileHost(File(context.noBackupFilesDir, "locall").absolutePath, defaultName).also { host = it }
     }
 
-    suspend fun launch(context: Context, networks: NodeNetworks, start: Boolean): HostInfo = operations.withLock {
+    suspend fun resume(context: Context, networks: NodeNetworks): HostInfo = operations.withLock {
         val current = host(context)
-        current.setNetworks(networks.snapshot())
-        if (start) current.start() else current.resume()
+        networks.applyTo(current)
+        current.resume()
     }
     suspend fun startOnBoot(context: Context): Boolean = operations.withLock { host(context).startOnBoot() }
-    suspend fun setStartOnBoot(context: Context, enabled: Boolean): Boolean = operations.withLock {
-        host(context).setStartOnBoot(enabled)
-    }
     suspend fun stop(context: Context): HostInfo = operations.withLock { host(context).stop() }
     suspend fun status(): HostInfo = operations.withLock { host?.status() ?: stopped() }
-    suspend fun networkChanged(networks: List<HostNetwork>) = operations.withLock {
+    suspend fun networkChanged(networks: NodeNetworks) = operations.withLock {
         host?.let {
-            it.setNetworks(networks)
+            networks.applyTo(it)
             it.networkChanged()
         }
     }

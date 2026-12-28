@@ -13,7 +13,7 @@ use super::{
 };
 use crate::cli::connection::entry_status;
 
-fn address(view: &EntryView) -> String {
+pub(in crate::cli) fn address(view: &EntryView) -> String {
     let entry = &view.entry;
     if view.primary
         && view.adapter_id.as_deref() == Some("sunshine")
@@ -64,6 +64,8 @@ fn next_step(view: &EntryView) -> Option<String> {
     let service = unique_label(&entry.service_id);
     Some(match view.access {
         Paused | Blocked => format!("locall entry update {id} --enabled true"),
+        ServiceDisabled => format!("locall entry update {id} --service-enabled true"),
+        ProviderDisabled => return None,
         PortInUse => format!(
             "locall entry use {peer} {service} --endpoint {}",
             entry.endpoint_id
@@ -163,10 +165,17 @@ fn row(group: Vec<&EntryView>, node: Option<&NodeView>, details: bool) -> ([Stri
             } else {
                 address(view)
             };
-            extra.push(format!(
-                "  {label} · {local} · {}",
-                entry_status(view, None)
-            ));
+            let line = format!("  {label} · {local}");
+            extra.push(
+                if matches!(
+                    view.access,
+                    EntryAccess::ServiceDisabled | EntryAccess::ProviderDisabled
+                ) {
+                    line
+                } else {
+                    format!("{line} · {}", entry_status(view, None))
+                },
+            );
         }
         if details {
             extra.push(format!("  {} {}", tr!("list.entryId"), entry.id));
@@ -174,7 +183,8 @@ fn row(group: Vec<&EntryView>, node: Option<&NodeView>, details: bool) -> ([Stri
                 extra.push(format!("  {hint}"));
             }
         }
-        if (!grouped || view.entry.id == first.entry.id)
+        if (view.entry.id == first.entry.id
+            || !grouped && view.access != EntryAccess::ServiceDisabled)
             && let Some(hint) = next_step(view)
         {
             let line = format!("  {hint}");

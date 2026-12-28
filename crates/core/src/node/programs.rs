@@ -2,7 +2,8 @@
 
 use super::{
     Node,
-    services::{put_endpoint, read_service},
+    runtime::FlowScope,
+    services::{load_services, put_endpoint, read_service},
 };
 use crate::{CoreError, Result, model::*};
 use std::{
@@ -91,8 +92,8 @@ impl Node {
             .execute(|state| {
                 Box::pin(async move {
                     Ok(sqlx::query_as::<_, (bool, bool)>(
-                        "SELECT EXISTS(SELECT 1 FROM services WHERE kind='program'),
-                  EXISTS(SELECT 1 FROM services WHERE json_extract(adapter,'$.digest')=?)",
+                        "SELECT EXISTS(SELECT 1 FROM services WHERE enabled AND kind='program'),
+                  EXISTS(SELECT 1 FROM services WHERE enabled AND json_extract(adapter,'$.digest')=?)",
                     )
                     .bind(&*crate::adapter::SUNSHINE_DIGEST)
                     .fetch_one(&state.pool)
@@ -106,22 +107,21 @@ impl Node {
         let observed = tokio::task::spawn_blocking(move || scan_blocking(programs, sunshine))
             .await
             .map_err(|_| CoreError::internal())??;
-        let (changed, tasks) = self
-            .execute(move |state| {
+        let changed = self
+            .execute_and_drain(move |state| {
                 Box::pin(async move {
                     let mut changed = false;
                     let mut tasks = vec![];
                     let rows = sqlx::query(
-                        "SELECT * FROM services WHERE (? AND kind='program')
-                        OR (? AND json_extract(adapter,'$.digest')=?)",
+                        "SELECT * FROM services WHERE enabled AND ((? AND kind='program')
+                        OR (? AND json_extract(adapter,'$.digest')=?))",
                     )
                     .bind(programs)
                     .bind(sunshine)
                     .bind(&*crate::adapter::SUNSHINE_DIGEST)
                     .fetch_all(&state.pool)
                     .await?;
-                    for row in &rows {
-                        let service = read_service(&state.pool, row).await?;
+                    for service in load_services(&state.pool, &rows).await? {
                         let endpoints = if let Some(program) = &service.program {
                             reconcile(
                                 service.endpoints.clone(),
@@ -152,7 +152,10 @@ impl Node {
                         if service.adapter.is_some()
                             && endpoints.iter().any(|e| e.state == EndpointState::Waiting)
                         {
-                            tasks.extend(state.collect_flows(None, Some(&service.id), None));
+                            tasks.extend(state.stop_flows(FlowScope::ProvidedService {
+                                service: &service.id,
+                                peer: None,
+                            }));
                         }
                         changed = true;
                     }
@@ -160,7 +163,6 @@ impl Node {
                 })
             })
             .await?;
-        super::runtime::drain(tasks).await;
         if changed {
             self.directory_changed(None);
         }
@@ -169,12 +171,7 @@ impl Node {
 
     pub async fn program_targets(&self, id: &str) -> Result<Vec<String>> {
         let programs = scan().await?;
-        let service = self
-            .services()
-            .await?
-            .into_iter()
-            .find(|service| service.id == id)
-            .ok_or_else(CoreError::not_found)?;
+        let service = self.service(id).await?;
         let observed = targets_for(
             &programs,
             service.program.as_ref().ok_or_else(CoreError::not_found)?,

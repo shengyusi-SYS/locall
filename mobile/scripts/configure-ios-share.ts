@@ -3,6 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import type { BuildPhaseObject, PBXNativeTarget, XCBuildConfiguration } from 'xcode';
+import { numericVersion as projectVersion } from '../../scripts/version';
 
 const require = createRequire(import.meta.url);
 const xcode: typeof import('xcode') = require('xcode');
@@ -11,11 +12,9 @@ const plist = xcodeRequire('simple-plist');
 const root = path.resolve(import.meta.dir, '../ios/App');
 const projectPath = path.join(root, 'App.xcodeproj/project.pbxproj');
 const minimumIosVersion = '15.5';
-const projectVersion = JSON.parse(fs.readFileSync(path.resolve(import.meta.dir, '../../package.json'), 'utf8')).version;
-assert(/^\d+\.\d+\.\d+$/.test(projectVersion), 'The root package version must be a three-part application version');
-const checkOnly = process.argv.includes('--check');
-const team = process.env.LOCALL_APPLE_TEAM_ID;
-assert(process.argv.slice(2).every((argument) => argument === '--check'), 'Only --check is supported');
+const [mode, ...extra] = process.argv.slice(2);
+assert(!extra.length && (!mode || mode === '--check' || mode === '--sync-version'), 'Expected --check or --sync-version');
+const team = !mode && process.env.LOCALL_APPLE_TEAM_ID;
 assert(!team || /^[A-Z0-9]{10}$/.test(team), 'LOCALL_APPLE_TEAM_ID must be a real ten-character Apple team ID');
 const project = xcode.project(projectPath);
 project.parseSync();
@@ -76,7 +75,7 @@ const appInfo = plist.readFileSync(appInfoPath);
 const urlTypes = appInfo.CFBundleURLTypes ?? [];
 const scheme = { CFBundleURLName: 'fun.eztools.locall.invite', CFBundleTypeRole: 'Viewer', CFBundleURLSchemes: ['locall'] };
 const schemeIndex = urlTypes.findIndex((item: UrlType) => item.CFBundleURLName === scheme.CFBundleURLName || item.CFBundleURLSchemes?.includes('locall'));
-if (!checkOnly) {
+if (!mode) {
   if (schemeIndex === -1) urlTypes.push(scheme); else urlTypes[schemeIndex] = scheme;
   appInfo.CFBundleURLTypes = urlTypes;
   appInfo.NSCameraUsageDescription = 'Scan a QR code to pair devices.';
@@ -91,7 +90,7 @@ if (!checkOnly) {
   plist.writeFileSync(path.join(root, 'ShareExtension/Info.plist'), extensionInfo);
 }
 let extension = target('ShareExtension');
-if (!checkOnly) {
+if (!mode) {
   // xcode's public addTarget API installs the product, app embed phase, and target dependency.
   objects.PBXTargetDependency ??= {};
   objects.PBXContainerItemProxy ??= {};
@@ -130,7 +129,6 @@ if (!checkOnly) {
   fs.writeFileSync(podfilePath, podfile.replace(/platform :ios, '[^']+'/, `platform :ios, '${minimumIosVersion}'`));
   for (const config of configs(app)) {
     config.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = minimumIosVersion;
-    config.buildSettings.MARKETING_VERSION = projectVersion;
     config.buildSettings.CODE_SIGN_ENTITLEMENTS = 'App/App.entitlements';
     config.buildSettings.CODE_SIGN_STYLE = 'Automatic';
     if (team) config.buildSettings.DEVELOPMENT_TEAM = team;
@@ -147,7 +145,6 @@ if (!checkOnly) {
       GENERATE_INFOPLIST_FILE: 'NO',
       INFOPLIST_FILE: 'ShareExtension/Info.plist',
       IPHONEOS_DEPLOYMENT_TARGET: parent.IPHONEOS_DEPLOYMENT_TARGET,
-      MARKETING_VERSION: parent.MARKETING_VERSION,
       PRODUCT_BUNDLE_IDENTIFIER: extensionId(parent.PRODUCT_BUNDLE_IDENTIFIER),
       PRODUCT_NAME: '"$(TARGET_NAME)"',
       SKIP_INSTALL: 'YES',
@@ -182,10 +179,15 @@ if (!checkOnly) {
     for (const key of Object.keys(reference)) if (reference[key] === 'undefined') delete reference[key];
     if (String(unquote(reference.path)).endsWith('.entitlements')) reference.lastKnownFileType = 'text.plist.entitlements';
   }
-  fs.writeFileSync(projectPath, project.writeSync({ omitEmptyValues: true }));
 }
 assert(fs.readFileSync(path.join(root, 'Podfile'), 'utf8').includes(`platform :ios, '${minimumIosVersion}'`), 'Podfile must match the minimum iOS deployment target');
 assert(extension, 'ShareExtension target is missing');
+if (mode !== '--check') {
+  for (const config of [...configs(app), ...configs(extension)]) {
+    config.buildSettings.MARKETING_VERSION = projectVersion;
+  }
+  fs.writeFileSync(projectPath, project.writeSync({ omitEmptyValues: true }));
+}
 assert(project.hasFile('ShareExtension/Info.plist'), 'The extension Info.plist must be visible in the project');
 assert.equal(unquote(extension.pbxNativeTarget.productType), 'com.apple.product-type.app-extension');
 assert.equal(entries(objects.PBXNativeTarget).filter(([, item]) => unquote(item.name) === 'ShareExtension').length, 1);
@@ -222,4 +224,4 @@ assert(savedInfo.CFBundleURLTypes.some((item: UrlType) => item.CFBundleURLScheme
 assert(savedInfo.NSCameraUsageDescription && savedInfo.NSPhotoLibraryUsageDescription && savedInfo.NSLocalNetworkUsageDescription);
 assert.deepEqual(savedInfo.NSAppTransportSecurity, ats);
 assert.deepEqual(savedInfo.UIRequiredDeviceCapabilities, ['arm64']);
-console.log(`iOS ShareExtension ${checkOnly ? 'configuration verified' : 'configured'} (no iOS build performed).`);
+console.log(`iOS App and ShareExtension ${projectVersion} configuration verified.`);

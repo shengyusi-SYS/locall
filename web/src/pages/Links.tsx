@@ -5,11 +5,11 @@ import { IconActivity, IconArrowDownLeft, IconArrowUpRight, IconPlugConnected } 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, read } from '../api/client';
-import { devicesQuery, entriesQuery, linksQuery, nodeQuery, servicesQuery, startForwarding } from '../api/queries';
+import { devicesQuery, entriesQuery, forwardingAction, linksQuery, nodeQuery, servicesQuery, startForwarding } from '../api/queries';
 import type { LinkReport, NodeView, PeerConnection } from '../api/types';
 import { controlStatus, deviceOptions } from '../deviceNames';
 import { formats } from '../i18n';
-import { diagnosis, monitorUrl, preferredService, serviceLinks, type ServiceLink } from '../linkMonitor';
+import { monitorUrl, preferredService, serviceLinks, type ServiceLink } from '../linkMonitor';
 import { activeFlows, connectionPathLabel, formatLatency } from '../servicePresentation';
 import type { DeviceOption } from '../serviceCatalog';
 import { DevicePicker } from '../components/DevicePicker';
@@ -81,10 +81,8 @@ function Monitor({ report, node, options, peer, stations, inspect }: {
   const { state } = useLocation();
   const current = options.find((option) => option.value === peer);
   const control = current?.connection;
-  const check = useCommand(async () => {
-    const result = await read(api.POST('/api/v1/links/check/{peer_id}', { params: { path: { peer_id: peer } } }));
-    return { check: result, message: diagnosis(result, report) } as const;
-  });
+  const check = useCommand(() => read(api.POST('/api/v1/links/check/{peer_id}', { params: { path: { peer_id: peer } } })));
+  const recovered = check.data?.directory_error && control?.directory_ready && (control.directory_attempt?.at ?? 0) > check.data.at;
   if (stations) return <>
     <NetworkReport report={report} />
     <StationList report={report} node={node} devices={options} focus={state?.focus} />
@@ -109,7 +107,7 @@ function Monitor({ report, node, options, peer, stations, inspect }: {
         </Group>
         <ErrorNotice error={check.error} />
         {check.isPending && <Text size="sm" role="status" c="dimmed">{t('monitor.checking')}</Text>}
-        {check.data && <CheckResult {...check.data} inspect={inspect} />}
+        {check.data && !recovered && <CheckResult check={check.data} peer={peer} inspect={inspect} />}
         <DeviceLinks peer={peer} node={node} control={control} inspect={inspect} />
       </>}
     </div> : <EmptyState title={t('monitor.noPeers')} action={<Button component={Link} to="/pair">{t('device.pair')}</Button>} />}
@@ -151,8 +149,9 @@ export function LinksPage() {
       ]} />} />
     <Stack gap="lg" className="link-monitor" ref={panel}>
       <ErrorNotice error={devices.error ?? node.error ?? start.error} />
-      {node.isPending ? <LoadingRows /> : !data ? null : !running ? <EmptyState title={t('error.stopped')} action={
-        <Button loading={start.isPending} disabled={!['stopped', 'failed'].includes(data.runtime)}
+      {node.isPending ? <LoadingRows /> : !data ? null : data.runtime === 'waiting' ? <EmptyState title={t('status.waiting')} action={null} />
+        : !running ? <EmptyState title={t('error.stopped')} action={
+        <Button loading={start.isPending} disabled={forwardingAction(data.runtime) !== 'start'}
           onClick={() => start.mutate(undefined)}>{t('node.start')}</Button>
       } /> : report.error ? <ErrorNotice error={report.error} /> : !report.data || (!stations && devices.isPending) ? <LoadingRows />
         : <Monitor key={peer + report.data.started_at} report={report.data} node={data} options={options}

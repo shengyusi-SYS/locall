@@ -85,6 +85,7 @@
 .panel-body { overflow-y: auto; overscroll-behavior: contain; padding: 6px calc(16px + var(--safe-right)) calc(28px + var(--safe-bottom)) calc(16px + var(--safe-left)); }
 .panel-body > *, .panel-body .mantine-Stack-root { min-width: 0; }
 .panel-body > h2 { font-size: 21px; margin: 0; overflow-wrap: anywhere; letter-spacing: -.02em; }
+.panel-body .setting-switch .mantine-Switch-body { align-items: center; min-height: 44px; }
 .panel-device { overflow-wrap: anywhere; }
 .panel-device svg { vertical-align: middle; }
 .panel-surface { padding: 12px 16px; border-radius: 14px; background: var(--surface); }

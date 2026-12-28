@@ -3,29 +3,32 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ApiError } from '../api/client';
 import type { components } from '../api/schema';
 import type { Entry, RemoteService } from '../api/types';
-import { joinService, type JoinInput } from '../shareService';
+import { joinService, type JoinInput } from '../joinService';
 import { ClientScriptApproval } from './ClientScriptApproval';
 import { PortConflictsDialog } from './ServiceControls';
 import { useCommand } from './shared';
 
-export type JoinRequest = JoinInput & {
+type JoinRequest = JoinInput & {
   device: string;
   name: string;
   endpoints?: RemoteService['endpoints'];
 };
-type PendingJoin = { request: JoinRequest; conflicts?: components['schemas']['PortConflict'][] };
+type LocalJoin = Omit<JoinRequest, 'invitation'>;
+type PendingJoin = { request: LocalJoin; conflicts?: components['schemas']['PortConflict'][] };
 
-export function useJoinService(onJoined: (request: JoinRequest, entries: Entry[]) => void) {
+export function useJoinService(onJoined: (request: Pick<LocalJoin, 'peer_id' | 'service_id'>, entries: Entry[]) => void) {
   const client = useQueryClient();
   const [pending, setPending] = useState<PendingJoin>();
-  const setReview = (request: JoinRequest) => setPending({ request });
+  const setReview = (request: LocalJoin) => setPending({ request });
   const close = () => setPending(undefined);
-  const join = useCommand(async (request: JoinRequest) => {
-    const result = await joinService(client, request);
-    if (result.status === 'approval') return setReview(request);
-    if (result.status === 'conflict') return setPending({ request, conflicts: result.conflicts });
-    close();
-    onJoined(request, result.entries);
+  const join = useCommand(async ({ device, name, endpoints, ...input }: JoinRequest) => {
+    const result = await joinService(client, input);
+    if (result.status === 'joined') {
+      close();
+      onJoined(input, result.entries);
+    } else {
+      setPending({ request: { ...result.request, device, name, endpoints }, conflicts: result.conflicts });
+    }
   });
   const dialogs = pending && (pending.conflicts
     ? <PortConflictsDialog key={JSON.stringify(pending.conflicts)} conflicts={pending.conflicts}

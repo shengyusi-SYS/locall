@@ -1,5 +1,4 @@
 use std::{
-    fs::OpenOptions,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -89,14 +88,10 @@ fn write_terminal(code: &QrCode, module_width: u32, mut output: impl Write) -> i
 }
 
 fn save_png(code: &QrCode, path: &Path) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    write_png(code, options.open(path)?)
+    let file = locall_core::store::private_write_options()
+        .create_new(true)
+        .open(path)?;
+    write_png(code, file)
 }
 
 fn write_png(code: &QrCode, output: impl Write) -> Result<()> {

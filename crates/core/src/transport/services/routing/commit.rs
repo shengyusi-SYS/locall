@@ -4,10 +4,15 @@ use super::{
     Node, PathChoice, PathStrategy, Response, Result, ServiceRequest, Session, TransportRuntime,
     excluded, session_gone, unavailable,
 };
-use crate::{AdaptivePath, LinkMode, PathPreference};
+use crate::{AdaptivePath, LinkMode, PathPreference, protocol::PathUpdate};
 use tokio::sync::MutexGuard;
 
 impl Session {
+    pub(super) fn path_update(&self, preference: PathPreference) -> ServiceRequest {
+        let current = self.path.borrow().as_ref().map(|route| route.path);
+        ServiceRequest::ApplyPath(PathUpdate::new(preference, current))
+    }
+
     // All incoming changes on a service connection have the same initiator
     // and use bidirectional streams. Fence an older request even if the newer
     // one is refused. A local choice has no peer stream number.
@@ -26,7 +31,6 @@ impl Session {
 impl TransportRuntime {
     pub(super) async fn accept_selection(
         &self,
-        node: &Node,
         session: &Session,
         preference: PathPreference,
         stream: u64,
@@ -36,7 +40,6 @@ impl TransportRuntime {
             return Err(excluded());
         }
         session.apply_selected(preference, &self.infrastructure.tracker, None)?;
-        self.connect_preferred_tcp(node, session);
         Ok(())
     }
 
@@ -71,10 +74,7 @@ impl TransportRuntime {
                         node,
                         session,
                         PathPreference {
-                            adaptive: Some(AdaptivePath {
-                                id,
-                                reason: strategy.selection_reason(),
-                            }),
+                            adaptive: Some(AdaptivePath::new(id, strategy.selection_reason())),
                             ..previous
                         },
                         Some(revision),
@@ -116,10 +116,7 @@ impl TransportRuntime {
         };
         preference.adaptive = session
             .latency_path(&preference, true)
-            .map(|id| AdaptivePath {
-                id: id.to_string(),
-                reason: preference.strategy.selection_reason(),
-            });
+            .map(|id| AdaptivePath::new(id.to_string(), preference.strategy.selection_reason()));
         self.commit_selection(node, session, preference.clone(), None)
             .await?;
         if previous.pinned != preference.pinned || previous.strategy != preference.strategy {
@@ -139,7 +136,6 @@ impl TransportRuntime {
             }
         }
         session.quality.lock().unwrap().recheck();
-        self.connect_preferred_tcp(node, session);
         Ok(())
     }
 
@@ -153,7 +149,7 @@ impl TransportRuntime {
         revision: Option<u64>,
     ) -> Result<()> {
         let pending = session
-            .send_command(node, ServiceRequest::ApplyPath(preference.clone()))
+            .send_command(node, session.path_update(preference.clone()))
             .await?;
         let result = match pending.read().await {
             Ok(reply) => match session.accept_reply(node, reply).await? {
@@ -182,7 +178,7 @@ impl TransportRuntime {
             if let Some(previous) = local {
                 session.apply_selected(previous, &self.infrastructure.tracker, None)?;
             }
-            let restore = ServiceRequest::ApplyPath(session.routing.preference());
+            let restore = session.path_update(session.routing.preference());
             session.request(node, restore).await
         }
         .await;

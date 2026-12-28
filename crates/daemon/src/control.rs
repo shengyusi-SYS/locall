@@ -156,6 +156,10 @@ impl Control {
             .client
             .request(method.clone(), self.endpoint(path, query))
             .header("X-Locall-Request", "1");
+        if matches!(path, ["links", "paths", _]) {
+            request =
+                request.timeout(locall_core::transport::TCP_PATH_TIMEOUT + Duration::from_secs(5));
+        }
         if method != Method::DELETE {
             request = request.json(body);
         }

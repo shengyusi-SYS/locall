@@ -8,4 +8,5 @@ crates/core/migrations/*.sql text eol=lf
 /mobile/branding export-ignore
 /docs/plan.md export-ignore
 /docs/experience.md export-ignore
+/docs/tcp-assessment.md export-ignore
 /docs/tcp-traversal.md export-ignore

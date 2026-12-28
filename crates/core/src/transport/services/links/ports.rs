@@ -1,8 +1,9 @@
 //! Membership and counters for one validated service route. A port has one
 //! primary path, and cannot become an independent pin or latency candidate.
+use super::super::Usage;
 use super::{ConnectionPath, Decision, PathId, Result, Route, Session, Tracker, TransportAddr};
 use crate::transport::carrier::Origin;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 impl Decision {
     pub(super) fn is_member(&self, id: PathId) -> bool {
@@ -23,7 +24,61 @@ impl Decision {
     }
 }
 
+impl Route {
+    pub(super) fn failover_checks(
+        &self,
+        relay_open: bool,
+        direct: &[PathId],
+    ) -> Option<Arc<[PathId]>> {
+        if self.path == ConnectionPath::Relay {
+            return None;
+        }
+        // Only a working relay lets us expire every direct path together.
+        // Otherwise leave the direct fallback on its normal idle timeout.
+        match (relay_open, direct.len() > 1) {
+            (false, false) => None,
+            (true, true) => Some(
+                self.members
+                    .iter()
+                    .copied()
+                    .chain(direct.iter().copied().filter(|&id| id != self.id))
+                    .collect(),
+            ),
+            _ => Some(self.members.clone()),
+        }
+    }
+}
+
 impl Session {
+    // Only tighten direct paths that can fail over. Leave the last usable
+    // path and relay reconnect timers alone. Joining a sibling must not
+    // reset an existing path's idle deadline.
+    pub(in crate::transport::services) fn refresh_liveness(&self, usage: &mut Usage) {
+        let route = self.path.borrow();
+        let fast_paths = route.as_ref().and_then(|route| {
+            if usage.business_flows > 0
+                && let Some(checks) = &usage.failover_checks
+            {
+                return Some(checks);
+            }
+            (route.members.len() > 1).then_some(&route.members)
+        });
+        if usage.fast_paths.as_ref() == fast_paths {
+            return;
+        }
+        let old = usage.fast_paths.as_deref().unwrap_or_default();
+        let new = fast_paths.map(|p| p.as_ref()).unwrap_or_default();
+        let paths = self.connection.paths();
+        for (ids, others, ping, idle) in [(old, new, 5, 15), (new, old, 1, 4)] {
+            for id in ids.iter().filter(|id| !others.contains(id)) {
+                if let Some(path) = paths.get(*id) {
+                    let _ = path.set_liveness(Duration::from_secs(ping), Duration::from_secs(idle));
+                }
+            }
+        }
+        usage.fast_paths = fast_paths.cloned();
+    }
+
     pub(super) fn ports(&self, route: &Route) -> Vec<crate::ServicePort> {
         if route.path == ConnectionPath::Relay {
             return Vec::new();
@@ -34,7 +89,7 @@ impl Session {
             .iter()
             .filter_map(|id| {
                 let path = paths.get(*id)?;
-                let (local_port, remote_port) = match path.remote_addr() {
+                let (local_port, remote_port, tcp) = match path.remote_addr() {
                     TransportAddr::Ip(peer) => {
                         let local = self
                             .routing
@@ -42,12 +97,9 @@ impl Session {
                             .bound_sockets()
                             .into_iter()
                             .find(|addr| addr.is_ipv4() == peer.is_ipv4())?;
-                        (local.port(), peer.port())
+                        (local.port(), peer.port(), None)
                     }
-                    TransportAddr::Custom(remote) => {
-                        let socket = self.routing.carrier.path(remote)?;
-                        (socket.local_addr.port(), socket.peer_addr.port())
-                    }
+                    TransportAddr::Custom(remote) => self.routing.carrier.port_stats(remote)?,
                     _ => return None,
                 };
                 let stats = path.stats();
@@ -58,6 +110,9 @@ impl Session {
                     rtt_ms: stats.rtt.as_secs_f64() * 1000.,
                     sent_bytes: stats.udp_tx.bytes,
                     received_bytes: stats.udp_rx.bytes,
+                    sent_packets: stats.sent_packets,
+                    lost_packets: stats.lost_packets,
+                    tcp,
                 })
             })
             .collect()
@@ -108,16 +163,6 @@ impl Session {
                 || state.is_member(extra.id())
             {
                 return false;
-            }
-            // Joining a sibling must not extend an existing path's idle deadline.
-            let first = !state.joined.iter().any(|&(id, _)| id == base.id());
-            for port in std::iter::once(&extra).chain(first.then_some(&base)) {
-                if port
-                    .set_liveness(Duration::from_secs(1), Duration::from_secs(4))
-                    .is_err()
-                {
-                    return false;
-                }
             }
             state.joined.push((base.id(), extra.id()));
             state.joined.sort_unstable();

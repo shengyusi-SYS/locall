@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { IconCheck, IconDeviceDesktop, IconMinus, IconPlus } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, errorText } from '../api/client';
-import { adaptersQuery, devicesQuery, nodeQuery, servicesQuery } from '../api/queries';
+import { adaptersQuery, devicesQuery, forwardingAction, nodeQuery, servicesQuery } from '../api/queries';
 import { deviceOptions } from '../deviceNames';
 import type { components } from '../api/schema';
 import type { ProvidedService } from '../api/types';
@@ -132,8 +132,8 @@ function ShareForm({ service, devices, error, peerId, retry, onClose }: SharePro
     createShareLink(client, service, { duration, lan: sameNetwork, max_devices: Number(limit) }));
   const sameNetwork = !lan && create.error instanceof ApiError && create.error.detail.code === 'INVITE_NOT_READY';
   const busy = direct.isPending || create.isPending;
-  const starting = !node || ['starting', 'stopping'].includes(node.runtime);
-  const canCreate = !starting && Number(limit) >= 1;
+  const action = forwardingAction(node?.runtime);
+  const canCreate = action && Number(limit) >= 1;
   const directMode = method === 'devices';
   return <FormModal title={t('sharing.title', { name: service.name })} opened onClose={onClose} submitting={busy}>
     <Stack gap="md" className={classes.form}>
@@ -152,8 +152,8 @@ function ShareForm({ service, devices, error, peerId, retry, onClose }: SharePro
             <Text size="sm" c="dimmed">{errorText(error)}</Text>
           </div>)}
           <ErrorNotice error={direct.error} />
-          <Button loading={direct.isPending} disabled={!recipients.length || starting} onClick={() => direct.mutate(undefined)}>
-            {node?.runtime !== 'running' ? t('service.startShare') : direct.data?.failed.length ? t('sharing.retry') : t('common.share')}
+          <Button loading={direct.isPending} disabled={!recipients.length || !action} onClick={() => direct.mutate(undefined)}>
+            {action === 'start' ? t('service.startShare') : direct.data?.failed.length ? t('sharing.retry') : t('common.share')}
           </Button>
         </> : <>
           <DeviceLimit value={limit} onChange={setLimit} disabled={busy} />
@@ -167,7 +167,7 @@ function ShareForm({ service, devices, error, peerId, retry, onClose }: SharePro
           {sameNetwork ? <Button variant="light" disabled={!canCreate} onClick={() => create.mutate(true)}>{t('sharing.useLan')}</Button>
             : <ErrorNotice error={create.error} />}
           <Button loading={create.isPending} disabled={!canCreate} onClick={() => create.mutate(lan)}>
-            {node?.runtime === 'running' ? t('sharing.generate') : t('sharing.start')}
+            {action === 'start' ? t('sharing.start') : t('sharing.generate')}
           </Button>
         </>}
       </>}

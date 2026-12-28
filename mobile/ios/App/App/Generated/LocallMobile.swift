@@ -507,36 +507,21 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 public protocol MobileHostProtocol: AnyObject, Sendable {
     
-    /**
-     * Opens process-owned management. Android promotes its Service before resume.
-     */
-    func initialize() async throws  -> HostInfo
-    
-    /**
-     * A native connectivity hint never starts a stopped host or changes saved intent.
-     */
     func networkChanged() async 
     
     /**
-     * Applies saved intent after native startup or an allowed lifecycle recovery.
+     * Startup and foreground recovery only apply the intent saved by the user.
      */
     func resume() async throws  -> HostInfo
     
-    func setNetworks(networks: [HostNetwork]) 
-    
-    func setStartOnBoot(enabled: Bool) async throws  -> Bool
-    
-    /**
-     * Enables the saved keep-running preference and starts forwarding.
-     */
-    func start() async throws  -> HostInfo
+    func setNetworks(networks: [HostNetwork], ipv6Gateways: [String: [String]]) 
     
     func startOnBoot() async throws  -> Bool
     
     func status() async throws  -> HostInfo
     
     /**
-     * Disables keep-running while retaining management.
+     * The Android notification is itself a user command, independent of HTTP.
      */
     func stop() async throws  -> HostInfo
     
@@ -606,29 +591,6 @@ public convenience init(dataDir: String, defaultName: String) {
     
 
     
-    /**
-     * Opens process-owned management. Android promotes its Service before resume.
-     */
-open func initialize()async throws  -> HostInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_locall_mobile_fn_method_mobilehost_initialize(
-                    self.uniffiCloneHandle()
-                    
-                )
-            },
-            pollFunc: ffi_locall_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_locall_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_locall_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeHostInfo_lift,
-            errorHandler: FfiConverterTypeHostError_lift
-        )
-}
-    
-    /**
-     * A native connectivity hint never starts a stopped host or changes saved intent.
-     */
 open func networkChanged()async   {
     return
         try!  await uniffiRustCallAsync(
@@ -648,7 +610,7 @@ open func networkChanged()async   {
 }
     
     /**
-     * Applies saved intent after native startup or an allowed lifecycle recovery.
+     * Startup and foreground recovery only apply the intent saved by the user.
      */
 open func resume()async throws  -> HostInfo  {
     return
@@ -667,49 +629,13 @@ open func resume()async throws  -> HostInfo  {
         )
 }
     
-open func setNetworks(networks: [HostNetwork])  {try! rustCall() {
+open func setNetworks(networks: [HostNetwork], ipv6Gateways: [String: [String]])  {try! rustCall() {
     uniffi_locall_mobile_fn_method_mobilehost_set_networks(
             self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeHostNetwork.lower(networks),$0
+        FfiConverterSequenceTypeHostNetwork.lower(networks),
+        FfiConverterDictionaryStringSequenceString.lower(ipv6Gateways),$0
     )
 }
-}
-    
-open func setStartOnBoot(enabled: Bool)async throws  -> Bool  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_locall_mobile_fn_method_mobilehost_set_start_on_boot(
-                    self.uniffiCloneHandle(),
-                    FfiConverterBool.lower(enabled)
-                )
-            },
-            pollFunc: ffi_locall_mobile_rust_future_poll_i8,
-            completeFunc: ffi_locall_mobile_rust_future_complete_i8,
-            freeFunc: ffi_locall_mobile_rust_future_free_i8,
-            liftFunc: FfiConverterBool.lift,
-            errorHandler: FfiConverterTypeHostError_lift
-        )
-}
-    
-    /**
-     * Enables the saved keep-running preference and starts forwarding.
-     */
-open func start()async throws  -> HostInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_locall_mobile_fn_method_mobilehost_start(
-                    self.uniffiCloneHandle()
-                    
-                )
-            },
-            pollFunc: ffi_locall_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_locall_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_locall_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeHostInfo_lift,
-            errorHandler: FfiConverterTypeHostError_lift
-        )
 }
     
 open func startOnBoot()async throws  -> Bool  {
@@ -747,7 +673,7 @@ open func status()async throws  -> HostInfo  {
 }
     
     /**
-     * Disables keep-running while retaining management.
+     * The Android notification is itself a user command, independent of HTTP.
      */
 open func stop()async throws  -> HostInfo  {
     return
@@ -1255,6 +1181,32 @@ fileprivate struct FfiConverterSequenceTypeHostNetwork: FfiConverterRustBuffer {
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringSequenceString: FfiConverterRustBuffer {
+    public static func write(_ value: [String: [String]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterSequenceString.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: [String]] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: [String]]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterSequenceString.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
 private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
 private let UNIFFI_RUST_FUTURE_POLL_WAKE: Int8 = 1
 
@@ -1319,22 +1271,13 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_initialize() != 7272) {
+    if (uniffi_locall_mobile_checksum_method_mobilehost_network_changed() != 29588) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_network_changed() != 17523) {
+    if (uniffi_locall_mobile_checksum_method_mobilehost_resume() != 62019) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_resume() != 50712) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_set_networks() != 32785) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_set_start_on_boot() != 18215) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_start() != 58677) {
+    if (uniffi_locall_mobile_checksum_method_mobilehost_set_networks() != 11188) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_locall_mobile_checksum_method_mobilehost_start_on_boot() != 43598) {
@@ -1343,7 +1286,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_locall_mobile_checksum_method_mobilehost_status() != 36870) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_locall_mobile_checksum_method_mobilehost_stop() != 48150) {
+    if (uniffi_locall_mobile_checksum_method_mobilehost_stop() != 64285) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_locall_mobile_checksum_constructor_mobilehost_new() != 55184) {

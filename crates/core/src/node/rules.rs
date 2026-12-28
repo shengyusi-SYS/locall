@@ -1,6 +1,6 @@
 //! Resolve one service rule and determine which grants and live flows survive a change.
 use super::{adapters::package, programs, valid_name};
-use crate::{CoreError, Protocol, Result, adapter::SUNSHINE_DIGEST, model::*};
+use crate::{CoreError, Protocol, Result, model::*};
 use sqlx::SqlitePool;
 use std::collections::{BTreeSet, HashSet};
 
@@ -54,11 +54,7 @@ impl ProgramWeb {
 
 impl Service {
     pub(super) fn observes_program(&self) -> bool {
-        self.program.is_some()
-            || self
-                .adapter
-                .as_ref()
-                .is_some_and(|a| a.digest == *SUNSHINE_DIGEST)
+        self.program.is_some() || self.adapter.as_ref().is_some_and(|a| a.is_sunshine())
     }
 
     pub(super) async fn apply_rule(
@@ -85,7 +81,7 @@ impl Service {
                 }
                 let template = package(pool, &binding.digest).await?;
                 let mut resolved = template.resolve(binding.base_port, &self.endpoints)?;
-                if binding.digest == *SUNSHINE_DIGEST {
+                if binding.is_sunshine() {
                     if !programs::SUPPORTED {
                         return Err(CoreError::new(
                             "ADAPTER_UNSUPPORTED",

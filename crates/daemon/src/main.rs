@@ -1,5 +1,4 @@
 use std::{
-    fs::{File, OpenOptions},
     io::{self, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -8,8 +7,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, FromArgMatches, Parser, Subcommand};
-use locall_core::{Node, NodeConfig, UpdateSettings};
-use locall_manage::{ManageConfig, Management, auth::Backend, management_pool};
+use locall_core::{Node, NodeConfig, UpdateSettings, store};
+use locall_manage::{
+    ManageConfig, Management,
+    auth::{self, Backend},
+    management_pool,
+};
 use serde::Deserialize;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
@@ -145,7 +148,7 @@ struct PasswordArgs {
     name: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct FileConfig {
     data_dir: Option<PathBuf>,
@@ -156,18 +159,6 @@ struct FileConfig {
     management_listen_set: bool,
     #[serde(skip)]
     management_web_dir_set: bool,
-}
-
-impl Default for FileConfig {
-    fn default() -> Self {
-        Self {
-            data_dir: None,
-            name: String::new(),
-            management: ManageConfig::default(),
-            management_listen_set: false,
-            management_web_dir_set: false,
-        }
-    }
 }
 
 fn main() -> ExitCode {
@@ -270,7 +261,7 @@ async fn execute(
             command: windows_service::ServiceCommand::Run(_)
         })
     ) {
-        let log = OpenOptions::new()
+        let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(data_dir.join("service.log"))
@@ -295,7 +286,7 @@ async fn execute(
         }
         Command::Init(args) => {
             let password = read_password(args.password_stdin)?;
-            let _lock = lock_data_dir(&data_dir)?;
+            let _lock = launcher::lock_data_dir(&data_dir)?;
             let mut node_config = NodeConfig::new(&data_dir);
             node_config.name = args.name.unwrap_or(config.name);
             let node = Node::open(node_config).await?;
@@ -309,7 +300,7 @@ async fn execute(
                 bail!(tr!("runtime.nameOnly"));
             }
             let password = read_password(args.password_stdin)?;
-            let database = data_dir.join("locall.sqlite3");
+            let database = store::database_path(&data_dir);
             if !database.is_file() {
                 bail!(tr!("runtime.noData", path = database.display()));
             }
@@ -380,13 +371,14 @@ async fn run(
     stop: impl std::future::Future<Output = io::Result<()>>,
     started: impl FnOnce(&Node, &str, &CancellationToken) -> Result<()>,
 ) -> Result<()> {
-    let _lock = match lock_data_dir(&data_dir) {
-        Ok(lock) => lock,
-        Err(error) if args.open && launcher::process_is_locked(&error) => {
+    let _lock = if args.open {
+        let Some(lock) = launcher::try_lock_data_dir(&data_dir)? else {
             launcher::open(&data_dir, None, None, None).await?;
             return Ok(());
-        }
-        Err(error) => return Err(error),
+        };
+        lock
+    } else {
+        launcher::lock_data_dir(&data_dir)?
     };
     let _ = std::fs::remove_file(data_dir.join("management.url"));
     let mut node_config = NodeConfig::new(&data_dir);
@@ -425,10 +417,11 @@ async fn run(
     for path in [
         &mut management_config.tls_certificate,
         &mut management_config.tls_private_key,
-    ] {
-        if let Some(value) = path {
-            *value = std::fs::canonicalize(&*value).context(tr!("runtime.cert"))?;
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *path = std::fs::canonicalize(&*path).context(tr!("runtime.cert"))?;
     }
     management_config.validate().map_err(anyhow::Error::msg)?;
     let listen = management_config.listen.to_string();
@@ -517,14 +510,11 @@ async fn run(
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)?.write_all(bytes)
+    store::private_write_options()
+        .create(true)
+        .truncate(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 fn default_web_dir() -> PathBuf {
@@ -557,34 +547,11 @@ fn default_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".locall"))
 }
 
-fn lock_data_dir(directory: &Path) -> Result<File> {
-    #[cfg(unix)]
-    let existed = directory.exists();
-    std::fs::create_dir_all(directory).context(tr!("runtime.create"))?;
-    #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(directory.join("node.lock"))
-        .context(tr!("runtime.lock"))?;
-    file.try_lock().context(tr!("runtime.locked"))?;
-    Ok(file)
-}
-
 fn read_password(stdin: bool) -> Result<String> {
     let password = if stdin {
         let mut input = String::new();
         io::stdin()
-            .take(1027)
+            .take(auth::MAX_PASSWORD_BYTES as u64 + 3) // CRLF and one extra byte to detect overflow
             .read_to_string(&mut input)
             .context(tr!("runtime.password"))?;
         input.trim_end_matches(['\r', '\n']).to_owned()
@@ -596,7 +563,7 @@ fn read_password(stdin: bool) -> Result<String> {
         }
         password
     };
-    if !(12..=1024).contains(&password.len()) {
+    if auth::validate_new_password(&password).is_err() {
         bail!(tr!("runtime.length"));
     }
     Ok(password)

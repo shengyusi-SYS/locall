@@ -1,6 +1,9 @@
 mod carrier;
+mod control;
 mod discovery;
+mod handover;
 mod infrastructure;
+mod lifecycle;
 mod links;
 mod pairing;
 mod peers;
@@ -11,14 +14,14 @@ mod tcp;
 mod tracker;
 mod tuning;
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use carrier::Carrier;
 use discovery::Hint;
 use futures_util::{StreamExt, stream};
 use iroh::{
     Endpoint, EndpointAddr, Watcher,
-    endpoint::{Connection, RecvStream, SendStream, Side},
+    endpoint::{Connection, Side},
 };
 use peers::{Peer, Peers, is_network_error};
 pub(crate) use probes::validate_probes;
@@ -27,17 +30,18 @@ use services::Services;
 use tokio::{
     io::AsyncWrite,
     sync::Semaphore,
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    time::{sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    CoreError, DeviceLabel, NetworkSetting, NetworkStatus, Node, Pairing, PeerConnection, Result,
-    RuntimeState, Settings,
+    CoreError, NetworkSetting, NetworkStatus, Node, Pairing, Result, RuntimeState, Settings,
     protocol::{self, Envelope, Request, Response},
 };
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
+/// End-to-end budget for a TCP path request, including a possible replacement and probe.
+pub const TCP_PATH_TIMEOUT: Duration = tcp::PREPARE_WAIT;
 const TARGET_WAIT: Duration = Duration::from_secs(5);
 
 fn invitation_not_ready() -> CoreError {
@@ -56,7 +60,6 @@ pub struct TransportRuntime {
     tasks: TaskTracker,
     peers: Arc<Peers>,
     services: Arc<Services>,
-    directory_slots: Arc<Semaphore>,
     measurement_slot: Arc<Semaphore>,
     link_checks: Arc<Semaphore>,
     carrier: Carrier,
@@ -73,6 +76,10 @@ fn link_check_busy() -> CoreError {
 }
 
 impl TransportRuntime {
+    pub(crate) fn lan_discovery_active(&self) -> bool {
+        self.discovery.available()
+    }
+
     fn check_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         self.link_checks
             .try_acquire()
@@ -81,6 +88,10 @@ impl TransportRuntime {
 
     pub(crate) fn transport_defaults(&self) -> crate::TransportSettings {
         self.settings.transport
+    }
+
+    pub(crate) async fn service_availability(&self) -> ServiceAvailability {
+        self.services.availability(self.peers.available().await)
     }
 
     pub(crate) fn network_status(&self, saved: &Settings) -> NetworkStatus {
@@ -103,17 +114,31 @@ impl TransportRuntime {
         }
         NetworkStatus {
             active_egress: Some(active.egress.clone()),
+            mobile_network: self.network.mobile_network(),
             active_transport: Some(active.transport.resolved()),
             network_pending,
         }
     }
 
-    async fn bind(node: &Node, mut settings: Settings) -> Result<Self> {
-        settings.transport = settings.transport.defaults();
+    async fn bind(
+        node: &Node,
+        settings: Settings,
+        network: crate::network::Network,
+    ) -> Result<Self> {
         let infrastructure = infrastructure::Infrastructure::new(&settings)?;
-        let network = crate::network::Network::new(&settings).await?;
-        let carrier = Carrier::default();
         let builder = network.endpoint(infrastructure.builder(), settings.direct_port)?;
+        Self::bind_endpoint(node, settings, network, infrastructure, builder).await
+    }
+
+    async fn bind_endpoint(
+        node: &Node,
+        mut settings: Settings,
+        network: crate::network::Network,
+        infrastructure: infrastructure::Infrastructure,
+        builder: iroh::endpoint::Builder,
+    ) -> Result<Self> {
+        settings.transport = settings.transport.defaults();
+        let carrier = Carrier::default();
         let endpoint = carrier
             .configure_endpoint(builder)
             .secret_key(node.secret_key())
@@ -130,7 +155,7 @@ impl TransportRuntime {
                     if source.kind() == std::io::ErrorKind::AddrInUse {
                         return CoreError::port_in_use();
                     }
-                    if matches!(settings.egress, crate::Egress::Interface { .. }) {
+                    if settings.egress.requires_binding() {
                         return crate::network::unavailable();
                     }
                 }
@@ -149,7 +174,6 @@ impl TransportRuntime {
             peers: Arc::new(Peers::new(network.clone())),
             network,
             services: Arc::default(),
-            directory_slots: Arc::new(Semaphore::new(8)),
             measurement_slot: Arc::new(Semaphore::new(1)),
             link_checks: Arc::new(Semaphore::new(2)),
             carrier,
@@ -167,48 +191,6 @@ impl TransportRuntime {
                 _ = cancellation.cancelled() => {},
                 _ = future => {},
             }
-        });
-    }
-
-    pub(crate) async fn peer_connections(
-        &self,
-        devices: &[DeviceLabel],
-        wanted: &HashSet<String>,
-    ) -> Vec<PeerConnection> {
-        let mut result = Vec::with_capacity(devices.len());
-        for device in devices {
-            let peer = self.peers.get(&device.peer_id).await;
-            result.push(
-                peer.view(device.peer_id.clone(), wanted.contains(&device.peer_id))
-                    .await,
-            );
-        }
-        result
-    }
-
-    pub(crate) fn announce_change(&self, node: Node, changed_peer: Option<String>) {
-        let runtime = self.clone();
-        self.spawn(async move {
-            let peers = runtime.peers.connected_peers(changed_peer.as_deref()).await;
-            stream::iter(peers)
-                .for_each_concurrent(8, |peer| {
-                    let runtime = runtime.clone();
-                    let node = node.clone();
-                    async move {
-                        if node
-                            .require_paired_peer(&peer.remote_id().to_string())
-                            .await
-                            .is_ok()
-                        {
-                            let _ = timeout(
-                                CONNECT_WAIT,
-                                runtime.request_on(&node, &peer, Request::DirectoryChanged),
-                            )
-                            .await;
-                        }
-                    }
-                })
-                .await;
         });
     }
 
@@ -317,51 +299,6 @@ impl TransportRuntime {
         Ok(connection)
     }
 
-    async fn request_on(
-        &self,
-        node: &Node,
-        connection: &Connection,
-        request: Request,
-    ) -> Result<Envelope<Response>> {
-        let (mut send, mut recv) = connection.open_bi().await.map_err(peer_error)?;
-        send_control(node, &mut send, request).await?;
-        let response = protocol::read_reply(&mut recv).await.map_err(peer_error)?;
-        let _ = send.finish();
-        let peer_id = connection.remote_id().to_string();
-        self.peers.get(&peer_id).await.responded().await;
-        if let Response::Error(error) = response.message {
-            return Err(error);
-        }
-        Ok(response)
-    }
-
-    async fn request(&self, node: &Node, peer_id: &str, request: Request) -> Result<Response> {
-        let peer = self.peers.get(peer_id).await;
-        let result = timeout(CONNECT_WAIT, async {
-            let hint = match &request {
-                Request::PairSync { pairing_id, .. } => Some(Hint::Pairing(pairing_id)),
-                _ => None,
-            };
-            let connection = self.connection_via(node, peer_id, hint).await?;
-            let response = self.request_on(node, &connection, request).await?;
-            let _ = node.update_peer_name(peer_id, response.node_name).await;
-            Ok(response.message)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(CoreError::new(
-                "CONNECT_TIMEOUT",
-                "Device request timed out",
-            ))
-        });
-        if let Err(error) = &result {
-            if is_network_error(error) {
-                peer.failed(error).await;
-            }
-        }
-        result
-    }
-
     async fn accept_connections(self, node: Node) {
         while let Some(incoming) = self.endpoint.accept().await {
             let runtime = self.clone();
@@ -386,7 +323,7 @@ impl TransportRuntime {
         if !peer.register(connection.clone()).await {
             return;
         }
-        let tcp = self.carrier.retain_control(&connection, &peer.tcp);
+        let tcp = self.carrier.retain_control(&connection, &peer);
         let runtime = self.clone();
         self.spawn(async move {
             let mut _tcp = tcp;
@@ -406,7 +343,7 @@ impl TransportRuntime {
             loop {
                 let stream = tokio::select! {
                     Some(loss) = paths.next() => {
-                        _tcp = runtime.carrier.retain_control(&connection, &peer.tcp);
+                        _tcp = runtime.carrier.retain_control(&connection, &peer);
                         peer.path_changed(&connection, loss).await;
                         if let Some(path) = connection.paths().iter().find(|p| p.is_selected()) {
                             runtime.infrastructure.tracker.selected(path.remote_addr(), false);
@@ -433,135 +370,6 @@ impl TransportRuntime {
         });
     }
 
-    async fn handle_stream(
-        &self,
-        node: Node,
-        connection: Connection,
-        mut send: SendStream,
-        mut recv: RecvStream,
-    ) {
-        let request = timeout(
-            CONNECT_WAIT,
-            protocol::read_message::<_, Envelope<Request>>(&mut recv),
-        )
-        .await;
-        let (request, prefix) = match request {
-            Ok(Ok(value)) => value,
-            _ => return,
-        };
-        let peer_id = connection.remote_id().to_string();
-        let peer = self.peers.get(&peer_id).await;
-        peer.responded().await;
-        if let Request::TcpLink {
-            candidates,
-            nonce,
-            ipv6,
-        } = request.message
-        {
-            self.answer_tcp(
-                &node,
-                &connection,
-                &peer.tcp,
-                (candidates, nonce, ipv6),
-                (send, recv, prefix),
-            )
-            .await;
-            return;
-        }
-        let response = match self
-            .handle_control(
-                &node,
-                &connection,
-                &peer_id,
-                &request.node_name,
-                request.message,
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => Response::Error(error),
-        };
-        // PairSync may have just committed the first devices row.
-        let _ = node.update_peer_name(&peer_id, request.node_name).await;
-        if let Ok(settings) = node.settings().await {
-            let _ = protocol::write_reply(
-                &mut send,
-                &Envelope {
-                    node_name: settings.node_name,
-                    message: response,
-                },
-            )
-            .await;
-        }
-        let _ = send.finish();
-    }
-
-    async fn handle_control(
-        &self,
-        node: &Node,
-        connection: &Connection,
-        peer_id: &str,
-        peer_name: &str,
-        request: Request,
-    ) -> Result<Response> {
-        match request {
-            Request::RequestInvite { tcp } => self.request_invite(node, connection, tcp).await,
-            Request::PairBegin {
-                invitation_id,
-                token,
-                address,
-            } => {
-                let route = pairing::route(connection, address, peer_name)?;
-                self.claim(node, &invitation_id, &token, route).await
-            }
-            Request::PairSync {
-                pairing_id,
-                confirmed,
-                committed,
-            } => {
-                let pairing = node
-                    .receive_pairing_status(peer_id, &pairing_id, confirmed, committed)
-                    .await?;
-                Ok(Response::Pairing(pairing))
-            }
-            Request::ListServices => Ok(Response::Services(node.services_for_peer(peer_id).await?)),
-            Request::SharePreview { link_id, token } => {
-                let (service, already_authorized) =
-                    node.preview_for_peer(peer_id, link_id, token).await?;
-                Ok(Response::ShareOffer {
-                    service: Box::new(service),
-                    already_authorized,
-                })
-            }
-            Request::ShareClaim {
-                link_id,
-                token,
-                address,
-            } => {
-                let route = pairing::route(connection, address, peer_name)?;
-                let service_id = node.grant_share_link(route, link_id, token).await?;
-                Ok(Response::ShareClaimed {
-                    service_id,
-                    address: self.endpoint.addr(),
-                })
-            }
-            Request::ClientScript { service_id, digest } => Ok(Response::ClientScript(
-                node.share_client_script(peer_id, &service_id, &digest)
-                    .await?,
-            )),
-            Request::DirectoryChanged => {
-                node.require_paired_peer(peer_id).await?;
-                let peer = self.peers.get(peer_id).await;
-                peer.invalidate().await;
-                // A changed grant can affect a paused entry or be the first service
-                // shared with this peer. Refresh once without making it a keepalive.
-                self.schedule_directory(node, peer_id.to_owned(), peer);
-                Ok(Response::Ready)
-            }
-            Request::TcpLink { .. } => unreachable!("TCP link has its own control exchange"),
-        }
-    }
-
     async fn synchronize(&self, node: &Node) {
         if let Ok(pairings) = node.pairings(crate::node::PairingScope::Pending).await {
             stream::iter(pairings)
@@ -574,90 +382,6 @@ impl TransportRuntime {
                 .await;
         }
     }
-
-    pub(crate) async fn refresh_peer_services(
-        &self,
-        node: &Node,
-        id: &str,
-        force: bool,
-    ) -> Result<()> {
-        let peer = self.peers.get(id).await;
-        let _refresh = peer.refresh.lock().await;
-        self.refresh_peer_locked(node, id, &peer, force).await
-    }
-
-    async fn refresh_peer_locked(
-        &self,
-        node: &Node,
-        id: &str,
-        peer: &Peer,
-        force: bool,
-    ) -> Result<()> {
-        if !force && !peer.refresh_due().await {
-            return Ok(());
-        }
-        let _slot = tokio::select! {
-            _ = self.cancellation.cancelled() => return Err(CoreError::new("CORE_STOPPED", "Forwarding stopped")),
-            permit = self.directory_slots.acquire() => permit.map_err(|_| CoreError::internal())?,
-        };
-        let started = Instant::now();
-        let result = async {
-            match self.request(node, id, Request::ListServices).await? {
-                Response::Services(services) => node.set_remote_services(id, services).await,
-                _ => Err(CoreError::new(
-                    "VERSION_UNSUPPORTED",
-                    "Incompatible device protocol",
-                )),
-            }
-        }
-        .await;
-        peer.refreshed(result.as_ref().err(), started.elapsed())
-            .await;
-        if result.is_ok() {
-            node.clear_peer_connection_errors(id).await?;
-            self.peers.wake.notify_one();
-        }
-        result
-    }
-
-    async fn maintain_peers(&self, node: &Node) -> Result<()> {
-        let entries = node.listening_entries().await?;
-        self.maintain_services(node, &entries);
-        let known = node.visible_peer_ids().await?;
-        let wanted = entries
-            .into_iter()
-            .filter(|e| e.enabled && known.contains(&e.peer_id))
-            .map(|e| e.peer_id)
-            .collect::<HashSet<_>>();
-        let mut protected = node.active_peers().await?;
-        protected.extend(wanted.iter().cloned());
-        protected.extend(
-            node.pairings(crate::node::PairingScope::Pending)
-                .await?
-                .into_iter()
-                .map(|p| p.peer_id),
-        );
-        self.peers.expire_idle(&protected, &known).await;
-        for id in wanted {
-            let peer = self.peers.get(&id).await;
-            if peer.refresh_due().await {
-                self.schedule_directory(node, id, peer);
-            }
-        }
-        Ok(())
-    }
-
-    fn schedule_directory(&self, node: &Node, id: String, peer: Arc<Peer>) {
-        let Ok(refresh) = peer.refresh.clone().try_lock_owned() else {
-            return;
-        };
-        let runtime = self.clone();
-        let node = node.clone();
-        self.spawn(async move {
-            let _refresh = refresh;
-            let _ = runtime.refresh_peer_locked(&node, &id, &peer, false).await;
-        });
-    }
 }
 
 fn tcp_link_unavailable() -> CoreError {
@@ -668,15 +392,6 @@ fn tcp_link_unavailable() -> CoreError {
 }
 
 impl Node {
-    pub async fn lan_discovery_active(&self) -> bool {
-        self.inner
-            .runtime
-            .read()
-            .await
-            .as_ref()
-            .is_some_and(|runtime| runtime.discovery.available())
-    }
-
     pub async fn network_status(&self, saved: &Settings) -> NetworkStatus {
         self.inner
             .runtime
@@ -690,146 +405,19 @@ impl Node {
     pub(crate) async fn service_availability(&self) -> ServiceAvailability {
         let runtime = self.inner.runtime.read().await.clone();
         match runtime {
-            Some(runtime) => runtime
-                .services
-                .availability(runtime.peers.available().await),
+            Some(runtime) => runtime.service_availability().await,
             None => ServiceAvailability::default(),
         }
     }
 
-    /// Native network callbacks and foreground recovery feed iroh's own migration logic.
-    pub async fn network_changed(&self) {
-        let runtime = self.inner.runtime.read().await.clone();
-        if let Some(runtime) = runtime {
-            let _ = self.refresh_network(&runtime, true).await;
-        } else if *self.inner.runtime_state.borrow() == RuntimeState::Failed {
-            let _ = self.reconcile_runtime().await;
-        }
-    }
-
     pub(crate) async fn transport(&self) -> Result<TransportRuntime> {
-        self.inner
-            .runtime
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| CoreError::new("CORE_STOPPED", "Start forwarding first"))
-    }
-
-    pub async fn start_runtime(&self) -> Result<()> {
-        let current = self.inner.runtime.write().await;
-        if current.is_some() {
-            return Ok(());
-        }
-        self.activate(current, self.settings().await?).await
-    }
-
-    async fn activate(
-        &self,
-        mut current: tokio::sync::RwLockWriteGuard<'_, Option<TransportRuntime>>,
-        settings: Settings,
-    ) -> Result<()> {
-        self.set_runtime_state(RuntimeState::Starting, None).await?;
-        let runtime = match TransportRuntime::bind(self, settings).await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                self.set_runtime_state(RuntimeState::Failed, Some(error.clone()))
-                    .await?;
-                return Err(error);
+        self.inner.runtime.read().await.clone().ok_or_else(|| {
+            if *self.inner.runtime_state.borrow() == RuntimeState::Waiting {
+                crate::network::unavailable()
+            } else {
+                CoreError::new("CORE_STOPPED", "Start forwarding first")
             }
-        };
-        runtime.start_tcp_listener().await;
-        runtime.start_discovery();
-        runtime.start_probes();
-        runtime.watch_relay_access();
-        self.watch_network(&runtime);
-        *current = Some(runtime.clone());
-        self.publish_runtime(RuntimeState::Running, None, Some(runtime.clone()))
-            .await?;
-        drop(current);
-        let receiver = runtime.clone();
-        let node = self.clone();
-        runtime.spawn(async move {
-            receiver.accept_connections(node).await;
-        });
-        let background = runtime.clone();
-        let node = self.clone();
-        runtime.spawn(async move {
-            let mut tick = interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                background.synchronize(&node).await;
-            }
-        });
-        let background = runtime.clone();
-        let node = self.clone();
-        runtime.spawn(async move {
-            let mut tick = interval(Duration::from_secs(5));
-            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tokio::select! { _ = tick.tick() => {}, _ = background.peers.wake.notified() => {} }
-                if let Err(error) = background.maintain_peers(&node).await {
-                    tracing::warn!(code = %error.code, "peer maintenance failed");
-                }
-            }
-        });
-        if crate::node::programs::SUPPORTED {
-            let node = self.clone();
-            runtime.spawn(async move {
-                let mut tick = interval(Duration::from_secs(1));
-                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                loop {
-                    tick.tick().await;
-                    if let Err(error) = node.refresh_program_targets().await {
-                        tracing::debug!(code = %error.code, "program target refresh failed");
-                    }
-                }
-            });
-        }
-        self.listening_entries().await?;
-        Ok(())
-    }
-
-    pub async fn set_keep_running(&self, enabled: bool) -> Result<()> {
-        self.update_settings(crate::UpdateSettings {
-            keep_running: Some(enabled),
-            ..Default::default()
         })
-        .await?;
-        self.reconcile_runtime().await
-    }
-
-    pub async fn reconcile_runtime(&self) -> Result<()> {
-        if self.settings().await?.keep_running {
-            self.start_runtime().await
-        } else {
-            self.stop_runtime().await
-        }
-    }
-
-    pub async fn stop_runtime(&self) -> Result<()> {
-        let mut current = self.inner.runtime.write().await;
-        let Some(runtime) = current.take() else {
-            if *self.inner.runtime_state.borrow() != RuntimeState::Stopped {
-                self.set_runtime_state(RuntimeState::Stopped, None).await?;
-            }
-            return Ok(());
-        };
-        self.shutdown(runtime).await?;
-        self.set_runtime_state(RuntimeState::Stopped, None).await
-    }
-
-    async fn shutdown(&self, runtime: TransportRuntime) -> Result<()> {
-        self.set_runtime_state(RuntimeState::Stopping, None).await?;
-        let stopped = self.stop_listeners_and_flows().await;
-        // A control stream can finish before iroh has sent the last close frame.
-        let _carriers = runtime.peers.retain_carriers().await;
-        runtime.endpoint.close().await;
-        runtime.cancellation.cancel();
-        runtime.tasks.close();
-        runtime.tasks.wait().await;
-        stopped
     }
 
     pub async fn client_script(&self, peer: &str, service: &str) -> Result<(String, String)> {
@@ -895,10 +483,7 @@ fn sync_request(pairing: &Pairing) -> Request {
 async fn apply_sync(node: &Node, pairing: &Pairing, response: Result<Response>) {
     let reply = response.and_then(|message| match message {
         Response::Pairing(remote) => Ok(remote),
-        _ => Err(CoreError::new(
-            "VERSION_UNSUPPORTED",
-            "Incompatible device protocol",
-        )),
+        _ => Err(control::incompatible()),
     });
     if let Err(error) = node.apply_pairing_reply(pairing, reply).await {
         tracing::debug!(code = %error.code, "pairing sync failed");
@@ -941,8 +526,9 @@ async fn send_control<W: AsyncWrite + Unpin, T: serde::Serialize>(
 mod tests {
     use super::*;
     use crate::{NodeConfig, UpdateSettings};
+    use std::collections::HashSet;
 
-    async fn private_nodes() -> (tempfile::TempDir, Node, Node) {
+    async fn private_nodes(listener_port: u16) -> (tempfile::TempDir, Node, Node) {
         let directory = tempfile::tempdir().unwrap();
         let local = Node::open(NodeConfig::new(directory.path().join("local")))
             .await
@@ -950,8 +536,9 @@ mod tests {
         let remote = Node::open(NodeConfig::new(directory.path().join("remote")))
             .await
             .unwrap();
-        for node in [&local, &remote] {
+        for (node, port) in [(&local, listener_port), (&remote, 0)] {
             node.update_settings(UpdateSettings {
+                direct_port: Some(port),
                 infrastructure_mode: Some("private".into()),
                 ..Default::default()
             })
@@ -963,8 +550,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_port_handover_keeps_tcp_and_releases_ports_on_stop() {
+        let address = std::net::TcpListener::bind("[::1]:0")
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (_dir, local, remote) = private_nodes(address.port()).await;
+        local.open_pairing_window().await.unwrap();
+        let pairing = remote.pair_by_address(&address.to_string()).await.unwrap();
+        let runtime = local.transport().await.unwrap();
+        let control = runtime
+            .peers
+            .get(&remote.device_id())
+            .await
+            .connection()
+            .await
+            .unwrap();
+        let tcp_path = || {
+            control
+                .paths()
+                .iter()
+                .find(|p| matches!(p.remote_addr(), iroh::TransportAddr::Custom(_)))
+                .map(|p| p.id())
+                .unwrap()
+        };
+        let before = tcp_path();
+        let mut epoch = runtime.endpoint.network_epoch();
+        runtime
+            .apply_network_change(crate::network::Change::Rebind, false)
+            .await;
+        timeout(CONNECT_WAIT, epoch.updated())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(
+            CONNECT_WAIT,
+            runtime.request_on(
+                &local,
+                &control,
+                Request::PairSync {
+                    pairing_id: pairing.id,
+                    confirmed: false,
+                    committed: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tcp_path(), before);
+        assert!(runtime.tcp_listener_status().1.is_none());
+
+        // Drop management's wait at the first suspension. A read must see
+        // the replacement, even while this test holds the old endpoint.
+        let mut restart = Box::pin(local.restart_runtime());
+        assert!(futures_util::poll!(&mut restart).is_pending());
+        drop(restart);
+        let next = local.transport().await.unwrap();
+        assert!(runtime.endpoint.is_closed());
+        assert!(next.tcp_listener_status().1.is_none());
+
+        let mut stop = Box::pin(local.stop_runtime());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        drop(stop);
+        local.stop_runtime().await.unwrap();
+        assert!(next.endpoint.is_closed());
+        assert_eq!(
+            local.runtime_status().await.unwrap().runtime,
+            RuntimeState::Stopped
+        );
+        let _released = std::net::TcpListener::bind(address).unwrap();
+        remote.stop_runtime().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn only_unfinished_pairings_sync() {
-        let (_dir, local, remote) = private_nodes().await;
+        let (_dir, local, remote) = private_nodes(0).await;
         let runtime = local.transport().await.unwrap();
         let invite = remote.create_invitation().await.unwrap();
         let session = local.begin_pairing(&invite.text).await.unwrap();
@@ -1013,7 +675,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a multicast-capable LAN interface"]
     async fn nearby_crossed_requests_and_unicast_only_invitation() {
-        let (_dir, a, b) = private_nodes().await;
+        let (_dir, a, b) = private_nodes(0).await;
         for node in [&a, &b] {
             node.open_pairing_window().await.unwrap();
         }
@@ -1086,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_callers_share_one_peer_connection() {
-        let (_dir, local, remote) = private_nodes().await;
+        let (_dir, local, remote) = private_nodes(0).await;
         let address = remote
             .transport()
             .await

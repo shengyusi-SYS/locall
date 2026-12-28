@@ -645,17 +645,11 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
-    external fun uniffi_locall_mobile_checksum_method_mobilehost_initialize(
-    ): Int
     external fun uniffi_locall_mobile_checksum_method_mobilehost_network_changed(
     ): Int
     external fun uniffi_locall_mobile_checksum_method_mobilehost_resume(
     ): Int
     external fun uniffi_locall_mobile_checksum_method_mobilehost_set_networks(
-    ): Int
-    external fun uniffi_locall_mobile_checksum_method_mobilehost_set_start_on_boot(
-    ): Int
-    external fun uniffi_locall_mobile_checksum_method_mobilehost_start(
     ): Int
     external fun uniffi_locall_mobile_checksum_method_mobilehost_start_on_boot(
     ): Int
@@ -689,18 +683,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_locall_mobile_fn_constructor_mobilehost_new(`dataDir`: RustBuffer.ByValue,`defaultName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
-    external fun uniffi_locall_mobile_fn_method_mobilehost_initialize(`ptr`: Long,
-    ): Long
     external fun uniffi_locall_mobile_fn_method_mobilehost_network_changed(`ptr`: Long,
     ): Long
     external fun uniffi_locall_mobile_fn_method_mobilehost_resume(`ptr`: Long,
     ): Long
-    external fun uniffi_locall_mobile_fn_method_mobilehost_set_networks(`ptr`: Long,`networks`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_locall_mobile_fn_method_mobilehost_set_networks(`ptr`: Long,`networks`: RustBuffer.ByValue,`ipv6Gateways`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_locall_mobile_fn_method_mobilehost_set_start_on_boot(`ptr`: Long,`enabled`: Byte,
-    ): Long
-    external fun uniffi_locall_mobile_fn_method_mobilehost_start(`ptr`: Long,
-    ): Long
     external fun uniffi_locall_mobile_fn_method_mobilehost_start_on_boot(`ptr`: Long,
     ): Long
     external fun uniffi_locall_mobile_fn_method_mobilehost_status(`ptr`: Long,
@@ -826,22 +814,13 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_initialize() != 7272) {
+    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_network_changed() != 29588) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_network_changed() != 17523) {
+    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_resume() != 62019) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_resume() != 50712) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_set_networks() != 32785) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_set_start_on_boot() != 18215) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_start() != 58677) {
+    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_set_networks() != 11188) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_locall_mobile_checksum_method_mobilehost_start_on_boot() != 43598) {
@@ -850,7 +829,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_locall_mobile_checksum_method_mobilehost_status() != 36870) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_stop() != 48150) {
+    if (lib.uniffi_locall_mobile_checksum_method_mobilehost_stop() != 64285) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_locall_mobile_checksum_constructor_mobilehost_new() != 55184) {
@@ -1254,36 +1233,21 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 
 public interface MobileHostInterface {
     
-    /**
-     * Opens process-owned management. Android promotes its Service before resume.
-     */
-    suspend fun `initialize`(): HostInfo
-    
-    /**
-     * A native connectivity hint never starts a stopped host or changes saved intent.
-     */
     suspend fun `networkChanged`()
     
     /**
-     * Applies saved intent after native startup or an allowed lifecycle recovery.
+     * Startup and foreground recovery only apply the intent saved by the user.
      */
     suspend fun `resume`(): HostInfo
     
-    fun `setNetworks`(`networks`: List<HostNetwork>)
-    
-    suspend fun `setStartOnBoot`(`enabled`: kotlin.Boolean): kotlin.Boolean
-    
-    /**
-     * Enables the saved keep-running preference and starts forwarding.
-     */
-    suspend fun `start`(): HostInfo
+    fun `setNetworks`(`networks`: List<HostNetwork>, `ipv6Gateways`: Map<kotlin.String, List<kotlin.String>>)
     
     suspend fun `startOnBoot`(): kotlin.Boolean
     
     suspend fun `status`(): HostInfo
     
     /**
-     * Disables keep-running while retaining management.
+     * The Android notification is itself a user command, independent of HTTP.
      */
     suspend fun `stop`(): HostInfo
     
@@ -1398,33 +1362,6 @@ open class MobileHost: Disposable, AutoCloseable, MobileHostInterface
     }
 
     
-    /**
-     * Opens process-owned management. Android promotes its Service before resume.
-     */
-    @Throws(HostException::class)
-    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `initialize`() : HostInfo {
-        return uniffiRustCallAsync(
-        callWithHandle { uniffiHandle ->
-            UniffiLib.uniffi_locall_mobile_fn_method_mobilehost_initialize(
-                uniffiHandle,
-                
-            )
-        },
-        { future, callback, continuation -> UniffiLib.ffi_locall_mobile_rust_future_poll_rust_buffer(future, callback, continuation) },
-        { future, continuation -> UniffiLib.ffi_locall_mobile_rust_future_complete_rust_buffer(future, continuation) },
-        { future -> UniffiLib.ffi_locall_mobile_rust_future_free_rust_buffer(future) },
-        // lift function
-        { FfiConverterTypeHostInfo.lift(it) },
-        // Error FFI converter
-        HostException.ErrorHandler,
-    )
-    }
-
-    
-    /**
-     * A native connectivity hint never starts a stopped host or changes saved intent.
-     */
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
     override suspend fun `networkChanged`() {
         return uniffiRustCallAsync(
@@ -1447,7 +1384,7 @@ open class MobileHost: Disposable, AutoCloseable, MobileHostInterface
 
     
     /**
-     * Applies saved intent after native startup or an allowed lifecycle recovery.
+     * Startup and foreground recovery only apply the intent saved by the user.
      */
     @Throws(HostException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -1469,62 +1406,17 @@ open class MobileHost: Disposable, AutoCloseable, MobileHostInterface
     )
     }
 
-    override fun `setNetworks`(`networks`: List<HostNetwork>)
+    override fun `setNetworks`(`networks`: List<HostNetwork>, `ipv6Gateways`: Map<kotlin.String, List<kotlin.String>>)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_locall_mobile_fn_method_mobilehost_set_networks(
         it,
-        FfiConverterSequenceTypeHostNetwork.lower(`networks`),_status)
+        FfiConverterSequenceTypeHostNetwork.lower(`networks`),FfiConverterMapStringSequenceString.lower(`ipv6Gateways`),_status)
 }
     }
     
     
-
-    
-    @Throws(HostException::class)
-    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `setStartOnBoot`(`enabled`: kotlin.Boolean) : kotlin.Boolean {
-        return uniffiRustCallAsync(
-        callWithHandle { uniffiHandle ->
-            UniffiLib.uniffi_locall_mobile_fn_method_mobilehost_set_start_on_boot(
-                uniffiHandle,
-                FfiConverterBoolean.lower(`enabled`),
-            )
-        },
-        { future, callback, continuation -> UniffiLib.ffi_locall_mobile_rust_future_poll_i8(future, callback, continuation) },
-        { future, continuation -> UniffiLib.ffi_locall_mobile_rust_future_complete_i8(future, continuation) },
-        { future -> UniffiLib.ffi_locall_mobile_rust_future_free_i8(future) },
-        // lift function
-        { FfiConverterBoolean.lift(it) },
-        // Error FFI converter
-        HostException.ErrorHandler,
-    )
-    }
-
-    
-    /**
-     * Enables the saved keep-running preference and starts forwarding.
-     */
-    @Throws(HostException::class)
-    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `start`() : HostInfo {
-        return uniffiRustCallAsync(
-        callWithHandle { uniffiHandle ->
-            UniffiLib.uniffi_locall_mobile_fn_method_mobilehost_start(
-                uniffiHandle,
-                
-            )
-        },
-        { future, callback, continuation -> UniffiLib.ffi_locall_mobile_rust_future_poll_rust_buffer(future, callback, continuation) },
-        { future, continuation -> UniffiLib.ffi_locall_mobile_rust_future_complete_rust_buffer(future, continuation) },
-        { future -> UniffiLib.ffi_locall_mobile_rust_future_free_rust_buffer(future) },
-        // lift function
-        { FfiConverterTypeHostInfo.lift(it) },
-        // Error FFI converter
-        HostException.ErrorHandler,
-    )
-    }
 
     
     @Throws(HostException::class)
@@ -1570,7 +1462,7 @@ open class MobileHost: Disposable, AutoCloseable, MobileHostInterface
 
     
     /**
-     * Disables keep-running while retaining management.
+     * The Android notification is itself a user command, independent of HTTP.
      */
     @Throws(HostException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -1998,6 +1890,45 @@ public object FfiConverterSequenceTypeHostNetwork: FfiConverterRustBuffer<List<H
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeHostNetwork.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterMapStringSequenceString: FfiConverterRustBuffer<Map<kotlin.String, List<kotlin.String>>> {
+    override fun read(buf: ByteBuffer): Map<kotlin.String, List<kotlin.String>> {
+        val len = buf.getInt()
+        return buildMap<kotlin.String, List<kotlin.String>>(len) {
+            repeat(len) {
+                val k = FfiConverterString.read(buf)
+                val v = FfiConverterSequenceString.read(buf)
+                this[k] = v
+            }
+        }
+    }
+
+    override fun allocationSize(value: Map<kotlin.String, List<kotlin.String>>): ULong {
+        val spaceForMapSize = 4UL
+        val spaceForChildren = value.map { (k, v) ->
+            FfiConverterString.allocationSize(k) +
+            FfiConverterSequenceString.allocationSize(v)
+        }.sum()
+        return spaceForMapSize + spaceForChildren
+    }
+
+    override fun write(value: Map<kotlin.String, List<kotlin.String>>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        // The parens on `(k, v)` here ensure we're calling the right method,
+        // which is important for compatibility with older android devices.
+        // Ref https://blog.danlew.net/2017/03/16/kotlin-puzzler-whose-line-is-it-anyways/
+        value.forEach { (k, v) ->
+            FfiConverterString.write(k, buf)
+            FfiConverterSequenceString.write(v, buf)
         }
     }
 }

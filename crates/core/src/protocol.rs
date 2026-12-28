@@ -7,8 +7,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use crate::{
-    ConnectionPath, CoreError, MeasurementMode, Pairing, PathPreference, PathStrategy,
-    RemoteService, SendProfile, ServiceLink,
+    ConnectionPath, CoreError, MeasurementMode, Pairing, PathDecisionReason, PathPreference,
+    PathStrategy, RemoteService, SendProfile, ServiceLink,
 };
 
 pub const ALPN: &[u8] = b"locall/8";
@@ -55,10 +55,37 @@ pub enum Request {
         digest: String,
     },
     TcpLink {
-        candidates: Vec<SocketAddr>,
+        #[serde(flatten)]
+        targets: TcpTargets,
         nonce: [u8; 16],
         ipv6: Option<bool>,
     },
+}
+
+/// Punch sockets and fixed listeners expect different first packets.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TcpTargets {
+    pub candidates: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<TcpHints>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TcpHints {
+    pub listeners: Vec<SocketAddr>,
+    /// Local TCP socket on the verified public-facing IPv4 exit.
+    pub exit_v4: Option<SocketAddr>,
+    #[serde(default)]
+    pub bind_failed: bool,
+}
+
+impl From<Vec<SocketAddr>> for TcpTargets {
+    fn from(candidates: Vec<SocketAddr>) -> Self {
+        Self {
+            candidates,
+            hints: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +118,20 @@ pub(crate) enum ClientPath {
     Relay,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TcpPlan {
+    Reuse([u8; 16]),
+    Open([u8; 16]),
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct TcpRequest {
+    pub ipv6: Option<bool>,
+    pub plan: Option<TcpPlan>,
+    pub automatic: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub(crate) enum ServiceRequest {
@@ -98,10 +139,7 @@ pub(crate) enum ServiceRequest {
         path_id: String,
     },
     OpenPath(ClientPath),
-    PrepareTcp {
-        ipv6: Option<bool>,
-        automatic: bool,
-    },
+    PrepareTcp(TcpRequest),
     ReviewPath {
         path_id: String,
         review: PathReview,
@@ -119,9 +157,11 @@ pub(crate) enum ServiceRequest {
         member: String,
     },
     ChoosePath(PathChoice),
-    ApplyPath(PathPreference),
+    ApplyPath(PathUpdate),
     Bind {
         service_id: String,
+        #[serde(default)]
+        tcp_plan: bool,
         #[serde(default)]
         download_mbps: u32,
     },
@@ -137,11 +177,74 @@ pub(crate) enum ServiceRequest {
     },
 }
 
+/// Keep the selected ID and a stable reason readable when a peer does not
+/// recognize why a trial stopped.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PathUpdate {
+    #[serde(flatten)]
+    preference: PathPreference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trial_interruption: Option<TrialInterruption>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TrialInterruption {
+    Realtime,
+    Inconclusive,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PathUpdate {
+    pub(crate) fn new(preference: PathPreference, current: Option<ConnectionPath>) -> Self {
+        use PathDecisionReason as Reason;
+        let mut update = Self {
+            preference,
+            trial_interruption: None,
+        };
+        if let Some(choice) = &mut update.preference.adaptive {
+            update.trial_interruption = match choice.reason {
+                Reason::Realtime => {
+                    choice.reason = if current == Some(ConnectionPath::Relay) {
+                        Reason::Relay
+                    } else {
+                        Reason::Direct
+                    };
+                    Some(TrialInterruption::Realtime)
+                }
+                Reason::Inconclusive => {
+                    choice.reason = Reason::Restored;
+                    Some(TrialInterruption::Inconclusive)
+                }
+                _ => None,
+            };
+        }
+        update
+    }
+
+    pub(crate) fn into_preference(mut self) -> PathPreference {
+        use PathDecisionReason as Reason;
+        if let Some(choice) = &mut self.preference.adaptive {
+            choice.reason = match (choice.reason, self.trial_interruption) {
+                (Reason::Direct | Reason::Relay, Some(TrialInterruption::Realtime)) => {
+                    Reason::Realtime
+                }
+                (Reason::Restored, Some(TrialInterruption::Inconclusive)) => Reason::Inconclusive,
+                _ => choice.reason,
+            };
+        }
+        self.preference
+    }
+}
+
 /// A live receiving counter and the conditions under which it was sampled.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Delivery {
     pub received: u64,
     pub blocked: bool,
+    #[serde(default)]
+    pub realtime: bool,
     pub ports: usize,
     pub revision: u64,
 }
@@ -172,12 +275,15 @@ pub enum Response {
         inspect: bool,
     },
     TcpCandidates(Vec<SocketAddr>),
+    TcpTargets(TcpTargets),
     OpenedPath(String),
     Delivered(Delivery),
     ServiceBound {
         #[serde(flatten)]
         link: ServiceLink,
         preference: PathPreference,
+        #[serde(default)]
+        tcp_plan: bool,
         #[serde(default)]
         download_mbps: u32,
     },
@@ -290,7 +396,44 @@ pub(crate) async fn read_reply<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AdaptivePath;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn trial_details_are_optional_for_applying_a_path() {
+        use ConnectionPath::{Direct, Relay, Tcp};
+        use PathDecisionReason::{Inconclusive, Realtime};
+
+        fn decode(json: serde_json::Value) -> PathPreference {
+            let ServiceRequest::ApplyPath(update) = serde_json::from_value(json).unwrap() else {
+                panic!("expected a path selection")
+            };
+            update.into_preference()
+        }
+
+        for (reason, path, base) in [
+            (Realtime, Tcp, "direct"),
+            (Realtime, Relay, "relay"),
+            (Inconclusive, Direct, "restored"),
+        ] {
+            let preference = PathPreference {
+                adaptive: Some(AdaptivePath::new("2".into(), reason)),
+                ..Default::default()
+            };
+            let command =
+                ServiceRequest::ApplyPath(PathUpdate::new(preference.clone(), Some(path)));
+            let mut json = serde_json::to_value(command).unwrap();
+            assert_eq!(json["data"]["adaptive"]["reason"], base);
+            assert_eq!(decode(json.clone()), preference);
+
+            // A peer that only reads the preference and one that encounters a
+            // future interruption reason must still agree on the selection.
+            let basic: PathPreference = serde_json::from_value(json["data"].clone()).unwrap();
+            assert_eq!(basic.adaptive.as_ref().unwrap().id, "2");
+            json["data"]["trial_interruption"] = "new_reason".into();
+            assert_eq!(decode(json), basic);
+        }
+    }
 
     #[tokio::test]
     async fn control_frames_use_tagged_json() {

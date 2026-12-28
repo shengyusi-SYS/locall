@@ -78,6 +78,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "ENDPOINT_CHANGED"
         | "PORT_IN_USE"
         | "ENTRY_PAUSED"
+        | "SERVICE_DISABLED"
+        | "PROVIDER_DISABLED"
         | "MEASUREMENT_BUSY"
         | "LINK_CHECK_BUSY"
         | "PATH_SESSION_GONE"
@@ -97,8 +99,12 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "UDP_LINK_UNAVAILABLE"
         | "RELAY_LINK_UNAVAILABLE"
         | "TCP_LINK_UNAVAILABLE"
-        | "TCP_FAMILY_BUSY"
+        | "TCP_CHANNEL_GONE"
+        | "TCP_PATH_LIMIT"
+        | "TCP_PATH_PENDING"
         | "TCP_NO_ADDRESS"
+        | "TCP_NO_PUBLIC_CANDIDATE"
+        | "TCP_DIAL_REFUSED"
         | "TCP_BIND_FAILED"
         | "TCP_DIAL_FAILED"
         | "TCP_ACCEPT_FAILED"
@@ -112,7 +118,9 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "DISCOVERY_UNAVAILABLE"
         | "LAN_UNAVAILABLE"
         | "INVITE_NOT_READY" => StatusCode::SERVICE_UNAVAILABLE,
-        "CONNECT_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
+        "CONNECT_TIMEOUT" | "TCP_SIGNAL_TIMEOUT" | "TCP_DIAL_TIMEOUT" | "TCP_HANDSHAKE_TIMEOUT" => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         "TARGET_UNAVAILABLE" | "TARGET_MAPPING_REQUIRED" | "ADAPTER_FETCH_FAILED" => {
             StatusCode::BAD_GATEWAY
         }

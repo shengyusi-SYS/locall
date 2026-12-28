@@ -195,6 +195,14 @@ pub(super) fn bytes(value: u64) -> String {
     scaled_amount(value, &["B", "KB", "MB", "GB", "TB"])
 }
 
+pub(super) fn elapsed(ms: f64) -> String {
+    if ms < 1000.0 {
+        milliseconds(ms)
+    } else {
+        format!("{:.1} s", ms / 1000.0)
+    }
+}
+
 pub(super) fn milliseconds(ms: f64) -> String {
     if ms < 0.1 {
         "<0.1 ms".into()
@@ -299,6 +307,8 @@ pub(super) fn entry_status(view: &EntryView, connection: Option<&ServiceConnecti
     match view.access {
         Ready => return connection.map_or_else(|| tr!("entry.ready").into(), connection_status),
         Paused => tr!("entry.stopped"),
+        ServiceDisabled => tr!("entry.serviceDisabled"),
+        ProviderDisabled => tr!("entry.providerDisabled"),
         Stopped => tr!("status.stopped"),
         PortInUse => tr!("entry.conflict"),
         ApprovalRequired => tr!("list.approval"),
@@ -324,7 +334,7 @@ pub(super) fn entry_status(view: &EntryView, connection: Option<&ServiceConnecti
 fn delayed_control_does_not_hide_live_service_traffic() {
     let node: NodeView = serde_json::from_value(serde_json::json!({
         "device_id": "local", "name": "local", "runtime": "running",
-        "active_flows": 1, "program_rules": false, "network_pending": [],
+        "version": env!("CARGO_PKG_VERSION"), "active_flows": 1, "program_rules": false, "network_pending": [],
         "connections": [{
             "peer_id": "peer", "state": "degraded", "directory_ready": false,
             "control": {"path": "direct", "ip_version": 6, "rtt_ms": 40},

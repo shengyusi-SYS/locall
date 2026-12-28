@@ -1,47 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { invitationKey, invitationLink } from './invitations';
 import { useWindowEvent } from '@mantine/hooks';
 
 export type ReceivedInvitation = { invitation?: string; image?: File };
-
-export function invitationLink(text: string) {
-  return text.match(/locall:\/\/invite\/[\w-]+\/[\w-]+/)?.[0];
-}
 
 // Keep a native invitation until pairing starts, a service is claimed, or the user dismisses it.
 export function useInvitationInbox(launch?: string | null) {
   const location = useLocation();
   const navigate = useNavigate();
   const [items, setItems] = useState<string[]>([]);
-  const opened = useRef<string | undefined>(undefined);
+  const [opened, setOpened] = useState<string>();
   const invitation = items[0];
   const receive = useCallback((text: string) => {
-    setItems((pending) => pending.includes(text) ? pending : [...pending, text]);
+    const key = invitationKey(text);
+    setItems((pending) => pending.some((item) => invitationKey(item) === key) ? pending : [...pending, text]);
   }, []);
+  const onDelivery = useEffectEvent((text: string) => {
+    if (location.pathname === '/' && opened === text) setOpened(undefined);
+    receive(text);
+  });
   useEffect(() => { if (launch) receive(launch); }, [launch, receive]);
   useEffect(() => {
     let mounted = true;
     void window.locallHost?.getPendingInvitations?.().then((items) => { if (mounted) items.forEach(receive); }).catch(() => undefined);
-    const remove = window.locallHost?.onInvitation?.(receive);
+    const remove = window.locallHost?.onInvitation?.(onDelivery);
     return () => { mounted = false; remove?.(); };
   }, [receive]);
   const open = useCallback(() => {
-    opened.current = invitation;
+    setOpened(invitation);
     navigate('/pair', { state: { invitation, back: true } });
   }, [invitation, navigate]);
   const finish = (value: string) => {
-    const text = items.find((item) => (invitationLink(item) ?? item.trim()) === value);
+    const key = invitationKey(value);
+    const text = items.find((item) => invitationKey(item) === key);
     if (!text) return;
+    if (opened === text) setOpened(undefined);
     setItems((queue) => queue.filter((item) => item !== text));
     void window.locallHost?.acknowledgeInvitation?.(text);
   };
   useEffect(() => {
-    if (!invitation || location.pathname !== '/' || opened.current === invitation ||
+    if (!invitation || location.pathname !== '/' || opened === invitation ||
       document.querySelector('[role="dialog"]') || document.activeElement?.matches('input, textarea')) return;
     open();
-  }, [invitation, location.pathname, open]);
+  }, [invitation, location.pathname, open, opened]);
   const visible = !!invitation && !(location.pathname === '/pair' && location.state?.invitation === invitation);
-  return { visible, open, finish, dismiss: () => finish(invitationLink(invitation) ?? invitation.trim()) };
+  return { visible, open, finish, dismiss: () => { if (invitation) finish(invitation); } };
 }
 
 export function useInvitationInput(receive?: (input: ReceivedInvitation) => void) {

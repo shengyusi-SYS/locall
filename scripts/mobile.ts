@@ -1,8 +1,7 @@
 import { copyFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { artifacts, bun, capture, prepareWeb, root, run } from './run';
+import { artifacts, bun, capture, cargoTargetDir, prepareWeb, root, run } from './run';
 
-const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
 const android = resolve(root, 'mobile/android');
 
 async function requireFile(path: string) {
@@ -16,10 +15,10 @@ export async function bindings(library?: string) {
   if (!library) {
     await run(['cargo', 'build', '--locked', '-p', 'locall-mobile', '--lib', '--bin', 'locall-bindgen', '--features', 'bindgen']);
     const filename = windows ? 'locall_mobile.dll' : process.platform === 'darwin' ? 'liblocall_mobile.dylib' : 'liblocall_mobile.so';
-    library = join(target, 'debug', filename);
+    library = join(cargoTargetDir, 'debug', filename);
   }
   await requireFile(resolve(root, library));
-  const bindgen = process.env.LOCALL_BINDGEN ?? join(target, 'debug', windows ? 'locall-bindgen.exe' : 'locall-bindgen');
+  const bindgen = process.env.LOCALL_BINDGEN ?? join(cargoTargetDir, 'debug', windows ? 'locall-bindgen.exe' : 'locall-bindgen');
   const outputs = {
     kotlin: 'mobile/android/app/src/main/uniffi',
     swift: 'mobile/ios/App/App/Generated',
@@ -70,7 +69,7 @@ export async function buildAndroid(reuseWeb: boolean, release: boolean) {
   await prepareWeb(reuseWeb);
   await bindings();
 
-  const stage = join(target, 'locall-android-jni');
+  const stage = join(cargoTargetDir, 'locall-android-jni');
   const output = join(android, 'app/src/main/jniLibs/arm64-v8a');
   const library = join(stage, 'arm64-v8a/liblocall_mobile.so');
   await run(['cargo', 'ndk', ...ndkArgs, '-o', stage,
@@ -110,7 +109,7 @@ export async function buildIos(reuseWeb: boolean) {
   const archive = join(destination, 'Locall-unsigned.xcarchive');
   await run(['xcodebuild', '-workspace', 'mobile/ios/App/App.xcworkspace', '-scheme', 'App',
     '-configuration', 'Release', '-destination', 'generic/platform=iOS', '-archivePath', archive,
-    'CODE_SIGNING_ALLOWED=NO', 'archive'], { env: { ...process.env, CARGO_TARGET_DIR: target } });
+    'CODE_SIGNING_ALLOWED=NO', 'archive'], { env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir } });
   const app = join(archive, 'Products/Applications/App.app');
   await requireFile(join(app, 'App'));
   await requireFile(join(app, 'PlugIns/ShareExtension.appex/ShareExtension'));

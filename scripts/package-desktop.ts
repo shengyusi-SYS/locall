@@ -2,7 +2,8 @@ import { existsSync } from 'node:fs';
 import { copyFile, mkdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { prepareNotices } from './prepare-notices';
-import { artifacts, capture, prepareWeb, root, run } from './run';
+import { artifacts, capture, cargoTargetDir, prepareWeb, root, run } from './run';
+import { version, numericVersion } from './version';
 
 export async function packageDesktop(target: string | undefined, reuseWeb: boolean, noBuild: boolean) {
   target ??= (await capture(['rustc', '-vV'])).match(/^host: (.+)$/m)?.[1];
@@ -16,6 +17,7 @@ export async function packageDesktop(target: string | undefined, reuseWeb: boole
   }
 
   const output = resolve(artifacts, 'desktop', target);
+  // cargo-dist uses the workspace distribution directory even with CARGO_TARGET_DIR.
   const distrib = resolve(root, 'target/distrib');
   const bundle = `locall-daemon-${target}`;
   const compiler = platform === 'win32' ? innoSetup() : undefined;
@@ -25,14 +27,13 @@ export async function packageDesktop(target: string | undefined, reuseWeb: boole
       await prepareNotices();
     }
     if (platform === 'darwin') {
-      await run(['bash', 'packaging/macos/desktop.sh', 'bundle', '', 'packaging/macos/Locall.app']);
+      await run(['bash', 'packaging/macos/desktop.sh', 'bundle', version, 'packaging/macos/Locall.app']);
     }
     const launcher = platform === 'win32' ? resolve(root, 'packaging/windows/locall-launch.exe') : undefined;
     try {
       if (launcher) {
-        const targetDir = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
         await run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', target, '-p', 'locall-launch']);
-        await copyFile(resolve(targetDir, target, 'dist', 'locall-launch.exe'), launcher);
+        await copyFile(resolve(cargoTargetDir, target, 'dist', 'locall-launch.exe'), launcher);
       }
       await run(['dist', 'build', '--artifacts=local', '--target', target]);
     } finally {
@@ -43,10 +44,10 @@ export async function packageDesktop(target: string | undefined, reuseWeb: boole
   if (platform === 'linux') {
     await run(['cargo', 'deb', '--no-build', '--profile', 'dist', '--target', target, '-p', 'locall-daemon', '--output', `${output}/`]);
   } else {
-    const { version } = await Bun.file(resolve(root, 'package.json')).json() as { version: string };
     const payload = resolve(distrib, bundle);
     if (compiler) {
-      await run([compiler, `/DPayloadDir=${payload}`, `/DPackageVersion=${version}`, `/O${output}`, 'packaging/windows/setup.iss']);
+      await run([compiler, `/DPayloadDir=${payload}`, `/DPackageVersion=${version}`, `/DNumericVersion=${numericVersion}`,
+        `/O${output}`, 'packaging/windows/setup.iss']);
     } else {
       await run(['bash', 'packaging/macos/package.sh', payload, resolve(output, `Locall-${version}-${target}.pkg`), version]);
     }

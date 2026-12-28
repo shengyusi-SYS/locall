@@ -3,6 +3,7 @@
     <string name="forwarding_channel">设备端口转发</string>
     <string name="forwarding_title">Locall 转发服务</string>
     <string name="forwarding_running">正在转发端口</string>
+    <string name="forwarding_waiting">正在等待可用网络</string>
     <string name="forwarding_retry">启动失败，正在重试…</string>
     <string name="forwarding_starting">正在启动转发…</string>
     <string name="forwarding_stop">停止转发</string>

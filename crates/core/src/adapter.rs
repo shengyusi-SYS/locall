@@ -130,9 +130,9 @@ impl AdapterPackage {
         digest(&serde_json::to_vec(self).expect("adapter manifest contains JSON values"))
     }
 
-    pub(crate) fn summary(&self, services: Vec<String>) -> InstalledAdapter {
+    pub(crate) fn summary(&self, digest: String, services: Vec<String>) -> InstalledAdapter {
         InstalledAdapter {
-            digest: self.digest(),
+            digest,
             id: self.id.clone(),
             name: self.name.clone(),
             version: self.version.clone(),

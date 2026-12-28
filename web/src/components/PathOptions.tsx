@@ -9,7 +9,8 @@ import { nodeQuery } from '../api/queries';
 import type { LinkHistory, LocalEgress, OpenPath, PathAction, PathProbe, PathTarget } from '../api/types';
 import { formats } from '../i18n';
 import { pathChoices, type ServiceLink } from '../linkMonitor';
-import { connectionPathLabel, egressFallback, formatLatency, interfaceLabel } from '../servicePresentation';
+import { connectionPathLabel, egressFallback, formatLatency, interfaceLabel, pathDecisionLabel } from '../servicePresentation';
+import { Ipv6Route } from './Ipv6Route';
 import { PathButtons, StrategyMenu, TryPathMenu } from './PathActions';
 import { PortActivity } from './PortActivity';
 import type { StationFocus } from './StationList';
@@ -48,8 +49,7 @@ export function PathOptions({ history, service, inspect, egress }: {
   const pin = preference?.pinned;
   const temporary = preference?.temporary;
   const fallback = routing?.fallback;
-  const current = paths.find((p) => p.selected);
-  const choices = pathChoices(history, service);
+  const { choices, current, allows, carrier, primary } = pathChoices(history, service);
   const [samples, setSamples] = useState<Record<string, Sample>>({});
   const client = useQueryClient();
   const command = useMutation({
@@ -87,7 +87,7 @@ export function PathOptions({ history, service, inspect, egress }: {
   }
   function buttons(path: OpenPath) {
     return routing && path.selectable && <PathButtons path={path} run={run} pending={pending}
-      canPin={routing.mode !== 'tcp'} pinned={preference?.pinned_id === path.id && !temporary} />;
+      pinned={preference?.pinned_id === path.id && !temporary} />;
   }
   function latency(path: OpenPath) {
     const sample = samples[path.id];
@@ -107,13 +107,11 @@ export function PathOptions({ history, service, inspect, egress }: {
   const reason = routing?.decision_reason;
   const status = [
     fallback && reason !== 'fallback' && t('monitor.fallback'),
-    reason && reason !== 'direct' && reason !== 'relay' && t(`monitor.${reason}`),
+    pathDecisionLabel(reason),
   ].filter(Boolean).join(' · ');
   const network = interfaceLabel(egress, true);
+  const ipv6 = history.ipv6_route;
   const notice = egressFallback(egress);
-  const manual = !!(pin || temporary);
-  const compare = routing && (routing.mode === 'auto' || paths.filter((p) => p.selectable).length > 1);
-  const showTcp = !service || !['relay', 'udp'].includes(routing?.mode ?? service.mode ?? 'auto');
   const attempted = command.error instanceof ApiError && command.error.detail.code === history.tcp_attempt?.error?.code;
   return <>
     {current && <div className="link-current">
@@ -128,12 +126,12 @@ export function PathOptions({ history, service, inspect, egress }: {
       {routing && <PortActivity routing={routing} />}
     </div>}
     {!current && service?.connection && <TrafficSummary links={[service.connection]} />}
-    {routing && (manual || compare) && <Stack gap={4}>
+    {routing && primary && <Stack gap={4}>
       <Group gap="xs" justify="space-between" className="path-toolbar">
         {routing.mode === 'auto' && <StrategyMenu value={routing.preference.strategy} pending={pending} run={run} />}
-        <Button size="sm" variant="light" disabled={!!pending} loading={pending?.action === (manual ? 'auto' : 'optimize')}
-          onClick={() => run({ action: manual ? 'auto' : 'optimize' })}>
-          {manual ? t('monitor.auto') : t('monitor.optimize')}
+        <Button size="sm" variant="light" disabled={!!pending} onClick={() => run(primary)}
+          loading={pending?.action === primary.action && (pending.action !== 'select' || pending.path_id === current?.id)}>
+          {primary.action === 'select' ? t('monitor.keepTrial') : primary.action === 'auto' ? t('monitor.auto') : t('monitor.optimize')}
         </Button>
       </Group>
       {pin && (temporary || fallback || !current) && <Text size="xs" c={temporary ? 'dimmed' : 'orange'}>
@@ -148,7 +146,7 @@ export function PathOptions({ history, service, inspect, egress }: {
           <Stack gap="sm">
             {routing && <Group gap="xs" justify="space-between">
               <Text size="xs" c="dimmed" className="row-content">{t('monitor.probeOnly')}</Text>
-              <TryPathMenu mode={routing.mode} freshPort={current?.route.path === 'direct'} pending={pending} run={run} />
+              <TryPathMenu allows={allows} freshPort={current?.route.path === 'direct'} pending={pending} run={run} />
             </Group>}
             {current?.selectable && routing && <Group justify="space-between" gap="xs">
               <Text size="sm" fw={500}>{t('monitor.selected')} · {pathName(current.route)}</Text>
@@ -169,7 +167,8 @@ export function PathOptions({ history, service, inspect, egress }: {
                 <Text size="xs" c="dimmed">{t(`monitor.${state}`)}</Text>
               </Group>;
             })}
-            {showTcp && <TcpAttempt history={history} />}
+            {carrier && <TcpAttempt carrier={carrier} attempt={history.tcp_attempt} />}
+            {ipv6 && <Ipv6Route route={ipv6} />}
           </Stack>
         </Accordion.Panel>
       </Accordion.Item>

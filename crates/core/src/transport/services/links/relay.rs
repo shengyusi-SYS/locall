@@ -21,7 +21,7 @@ impl Decision {
                     && self.preference.manual_id().is_none()
                     && match self.preference.strategy {
                         PathStrategy::Relay => true,
-                        PathStrategy::Tcp => self.tcp.is_none(),
+                        PathStrategy::Tcp => self.tcp.is_empty(),
                         _ => false,
                     }))
     }

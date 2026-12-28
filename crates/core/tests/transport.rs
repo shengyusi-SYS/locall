@@ -13,11 +13,14 @@ use tokio_util::sync::CancellationToken;
 fn assert_measured_path(
     measurement: ServiceMeasurement,
     path: ConnectionPath,
-    sender: SendProfile,
+    senders: [SendProfile; 2],
 ) {
     assert!(measurement.latency_ms > 0.0);
     assert_eq!(measurement.mode, MeasurementMode::Quick);
-    for direction in [measurement.upload, measurement.download] {
+    for (direction, sender) in [measurement.upload, measurement.download]
+        .into_iter()
+        .zip(senders)
+    {
         assert_eq!(direction.sender, sender);
         assert_eq!(direction.path, path);
         assert!(direction.bytes > 0 && direction.bytes <= 16 * 1024 * 1024);
@@ -284,17 +287,25 @@ async fn share_link_retries_use_one_grant_and_keep_independent_access() {
         .unwrap();
     let conflict = &used.conflicts[0];
     let entry = consumer
-        .claim_share_link(
-            &first.text,
-            vec![EntryPort {
+        .use_shared_service(UseService {
+            peer_id: used.peer_id,
+            service_id: used.service_id,
+            endpoint_id: None,
+            ports: vec![EntryPort {
                 endpoint_id: conflict.endpoint_id.clone(),
                 port: conflict.suggested_port,
             }],
-        )
+        })
         .await
         .unwrap()
         .entries
         .remove(0);
+    let reopened = consumer
+        .claim_share_link(&first.text, vec![])
+        .await
+        .unwrap();
+    assert_eq!(reopened.entries[0].id, entry.id);
+    assert_eq!(reopened.entries[0].listen_addr, entry.listen_addr);
     assert!(provider.devices().await.unwrap()[0].guest);
     assert_eq!(provider.share_links(None).await.unwrap()[0].claims.len(), 1);
     let mut stream = TcpStream::connect(&entry.listen_addr).await.unwrap();
@@ -423,11 +434,21 @@ async fn share_link_counts_each_device_once_even_when_claims_race() {
         second.claim_share_link(&link.text, vec![]),
         third.claim_share_link(&link.text, vec![])
     );
-    let other = match (a, b) {
-        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+    let (other, denied) = match (a, b) {
+        (Ok(_), Err(error)) => (error, &third),
+        (Err(error), Ok(_)) => (error, &second),
         _ => panic!("one place should remain"),
     };
     assert_eq!(other.code, "SHARE_FULL");
+    provider.close_share_link(&link.link.id).await.unwrap();
+    assert_eq!(
+        denied
+            .preview_share_link(&link.text)
+            .await
+            .unwrap_err()
+            .code,
+        "SHARE_CLOSED"
+    );
     first.claim_share_link(&link.text, vec![]).await.unwrap();
     provider
         .revoke_share_claim(&link.link.id, &first.device_id())
@@ -441,6 +462,11 @@ async fn share_link_counts_each_device_once_even_when_claims_race() {
     assert_eq!(
         first.preview_share_link(&link.text).await.unwrap_err().code,
         "SHARE_REVOKED"
+    );
+    provider.end_share_link(&link.link.id).await.unwrap();
+    assert_eq!(
+        first.preview_share_link(&link.text).await.unwrap_err().code,
+        "SHARE_ENDED"
     );
     for node in [first, second, third, provider] {
         node.stop_runtime().await.unwrap();
@@ -636,7 +662,7 @@ async fn paired_nodes_forward_and_revoke_a_real_tcp_stream() {
         .run(&CancellationToken::new(), |_| {})
         .await
         .unwrap();
-    assert_measured_path(measurement, ConnectionPath::Direct, SendProfile::Bbr3);
+    assert_measured_path(measurement, ConnectionPath::Direct, [SendProfile::Bbr3; 2]);
     let after_probe = consumer.snapshot().await.unwrap();
     let retained = after_probe.service_connections[0]
         .last_attempt
@@ -854,7 +880,7 @@ async fn direct_address_pairs_recovers_and_serves_in_both_directions() {
     assert_eq!(dialer.state, PairingState::Completed);
     assert_eq!(
         b.devices().await.unwrap()[0].fixed_addresses,
-        [host.clone()]
+        std::slice::from_ref(&host)
     );
 
     // The first authenticated directory request must finish the pairing.
@@ -880,21 +906,28 @@ async fn direct_address_pairs_recovers_and_serves_in_both_directions() {
     );
     let devices = b.devices().await.unwrap();
     assert_eq!(devices[0].name, "listener");
-    assert_eq!(devices[0].fixed_addresses, [host.clone()]);
+    assert_eq!(devices[0].fixed_addresses, std::slice::from_ref(&host));
 
     // Dial a hostname, then add the literal address to the same pairing.
     b.stop_runtime().await.unwrap();
     let direct = format!("localhost:{port}");
-    b.set_device_addresses(&a.device_id(), vec![direct.clone(), direct.to_uppercase()])
-        .await
-        .unwrap();
+    b.set_device_addresses(
+        &a.device_id(),
+        vec![
+            direct.clone(),
+            direct.to_uppercase(),
+            format!("[::1]:{port}"),
+        ],
+    )
+    .await
+    .unwrap();
     b.start_runtime().await.unwrap();
     let check = b.check_link(&a.device_id()).await.unwrap();
     assert!(check.directory_error.is_none(), "{check:?}");
     assert_eq!(b.pair_by_address(&host).await.unwrap().id, pairing.id);
     assert_eq!(
         b.devices().await.unwrap()[0].fixed_addresses,
-        [direct, host]
+        [direct, format!("[::1]:{port}"), host]
     );
 
     let (target, task) = echo_target().await;
@@ -935,17 +968,17 @@ async fn direct_address_pairs_recovers_and_serves_in_both_directions() {
         assert_eq!(history.tcp_carrier, TcpCarrierState::Ready);
         let attempt = history.tcp_attempt.unwrap();
         assert_eq!(attempt.stage, TcpStage::Validated);
-        // The primary carrier remains in use by both services. Requesting
-        // another family should explain the skipped dial and keep it alive.
-        let other_family = match attempt.ip_version.unwrap() {
-            4 => PathAction::TryTcp6,
-            _ => PathAction::TryTcp4,
+        // Probe the other family with an active aggregated stream. The probe
+        // must neither redirect the stream nor replace the shared carrier.
+        let selected = history.open_paths.iter().find(|p| p.selected).unwrap();
+        let (other_family, version) = match selected.route.ip_version.unwrap() {
+            4 => (PathAction::TryTcp6, 6),
+            _ => (PathAction::TryTcp4, 4),
         };
-        let error = consumer
+        consumer
             .path_action(&history.routing.unwrap().session, other_family)
             .await
-            .unwrap_err();
-        assert_eq!(error.code, "TCP_FAMILY_BUSY");
+            .unwrap();
         let history = consumer
             .link_history(
                 &provider.device_id(),
@@ -953,13 +986,29 @@ async fn direct_address_pairs_recovers_and_serves_in_both_directions() {
             )
             .await
             .unwrap();
-        assert_eq!(history.tcp_attempt.unwrap().stage, TcpStage::Skipped);
-        assert_eq!(history.tcp_carrier, TcpCarrierState::Ready);
+        let probe = history.tcp_attempt.unwrap();
+        assert_eq!(probe.stage, TcpStage::Probed);
+        assert_eq!(probe.ip_version, Some(version));
+        assert_eq!(
+            history.open_paths.iter().find(|p| p.selected).unwrap().id,
+            selected.id
+        );
         assert!(
             history
                 .open_paths
                 .iter()
-                .any(|p| p.selected && p.route.path == ConnectionPath::Tcp)
+                .any(|p| p.route.path == ConnectionPath::Tcp
+                    && p.route.ip_version == Some(version)
+                    && p.selectable
+                    && !p.selected)
+        );
+        client.write_u8(76).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), client.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            76
         );
     }
     b.stop_runtime().await.unwrap();
@@ -968,32 +1017,68 @@ async fn direct_address_pairs_recovers_and_serves_in_both_directions() {
 }
 
 async fn verify_ports(node: &Node, service: &str, stream: &mut TcpStream, count: usize) -> u64 {
+    let describe = |paths: &locall_core::ServicePaths| {
+        let selected = paths
+            .open_paths
+            .iter()
+            .find(|p| p.selected)
+            .map(|p| match p.route.path {
+                ConnectionPath::Direct => "UDP",
+                ConnectionPath::Tcp => "TCP",
+                ConnectionPath::Relay => "relay",
+            });
+        let route = &paths.routing;
+        format!(
+            "service={service} mode={:?} selected={} pairs={}/{} retry_ms={:?} ports={:?}",
+            route.mode,
+            selected.unwrap_or("none"),
+            route.ports.len(),
+            count,
+            route.port_retry_in_ms,
+            route.ports
+        )
+    };
     let read = || async {
         node.service_paths()
             .await
             .unwrap()
             .into_iter()
             .find(|s| s.service_id == service)
-            .unwrap()
-            .routing
-            .ports
+            .unwrap_or_else(|| {
+                panic!("service {service} lost its connection while checking {count} port pairs")
+            })
     };
-    let mut ports = read().await;
+    let mut paths = read().await;
     timeout(Duration::from_secs(8), async {
-        while ports.len() != count {
+        while paths.routing.ports.len() != count {
             sleep(Duration::from_millis(40)).await;
-            ports = read().await;
+            paths = read().await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("Expected {count} port pairs, found {ports:?}"));
+    .unwrap_or_else(|_| panic!("waiting for port pairs: {}", describe(&paths)));
+    let ports = &paths.routing.ports;
+    if paths.routing.mode == LinkMode::Tcp {
+        for port in ports {
+            let tcp = port.tcp.as_ref().expect("per-socket counters");
+            assert_eq!(tcp.dropped_packets, 0);
+            #[cfg(target_os = "linux")]
+            assert!(
+                tcp.socket
+                    .as_ref()
+                    .is_some_and(|s| s.congestion_window_bytes > 0)
+            );
+        }
+    }
     assert_eq!(
         ports
             .iter()
             .map(|p| (p.local_port, p.remote_port))
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        count
+        count,
+        "duplicate port pairs: {}",
+        describe(&paths)
     );
     // A single ordered application stream shares the same service connection.
     let bytes = (0..(1024 * 1024))
@@ -1001,19 +1086,27 @@ async fn verify_ports(node: &Node, service: &str, stream: &mut TcpStream, count:
         .collect::<Vec<_>>();
     let mut echoed = vec![0; bytes.len()];
     let (mut reader, mut writer) = stream.split();
-    timeout(Duration::from_secs(8), async {
-        tokio::try_join!(writer.write_all(&bytes), reader.read_exact(&mut echoed)).unwrap();
+    let echo = timeout(Duration::from_secs(8), async {
+        tokio::try_join!(writer.write_all(&bytes), reader.read_exact(&mut echoed))
     })
-    .await
-    .unwrap();
-    assert!(bytes == echoed);
+    .await;
+    assert!(
+        matches!(echo, Ok(Ok(_))) && bytes == echoed,
+        "single-stream echo failed ({echo:?}): {}",
+        describe(&paths)
+    );
     let after = read().await;
-    assert_eq!(after.len(), count);
+    assert_eq!(
+        after.routing.ports.len(),
+        count,
+        "after echo: {}",
+        describe(&after)
+    );
     // Count actual data, not a path validation packet or keep-alive.
     let carrying_data = ports
         .iter()
         .filter(|before| {
-            after.iter().any(|p| {
+            after.routing.ports.iter().any(|p| {
                 p.id == before.id
                     && p.sent_bytes > before.sent_bytes + 4096
                     && p.received_bytes > before.received_bytes + 4096
@@ -1022,14 +1115,15 @@ async fn verify_ports(node: &Node, service: &str, stream: &mut TcpStream, count:
         .count();
     assert!(
         carrying_data >= 2,
-        "single stream did not spread over the open ports: {after:?}"
+        "single stream did not spread over the open ports: {}",
+        describe(&after)
     );
     bytes.len() as u64
 }
 
 #[tokio::test]
 async fn services_keep_independent_connections_and_share_a_tcp_carrier() {
-    use locall_core::{PathAction, PathStrategy};
+    use locall_core::{PathAction, PathStrategy, TcpStage};
     async fn echo(client: &mut TcpStream, byte: u8) {
         timeout(Duration::from_secs(5), async {
             client.write_u8(byte).await.unwrap();
@@ -1144,6 +1238,18 @@ async fn services_keep_independent_connections_and_share_a_tcp_carrier() {
 
     provider
         .service_transport(
+            first_tcp.service_id.clone(),
+            None,
+            Some(UpdateServiceTuning {
+                tcp_congestion: Some(Some(locall_core::ReliableCongestion::Bbr3)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    provider
+        .service_transport(
             automatic.service_id.clone(),
             None,
             Some(UpdateServiceTuning {
@@ -1199,18 +1305,24 @@ async fn services_keep_independent_connections_and_share_a_tcp_carrier() {
     let bulk_bytes = verify_ports(&consumer, &first_tcp.service_id, &mut backup, 4).await;
 
     // Opening three more sockets must preserve the primary carrier's negotiation.
-    let tcp = consumer
-        .link_history(
-            &provider_id,
-            Some((first_tcp.service_id.clone(), ServiceDirection::Outgoing)),
-        )
-        .await
-        .unwrap()
-        .tcp_attempt
-        .unwrap();
-    assert_eq!(tcp.stage, locall_core::TcpStage::Validated);
+    let mut attempts = Vec::new();
+    for entry in [&first_tcp, &second_tcp] {
+        let history = consumer
+            .link_history(
+                &provider_id,
+                Some((entry.service_id.clone(), ServiceDirection::Outgoing)),
+            )
+            .await
+            .unwrap();
+        if let Some(attempt) = history.tcp_attempt {
+            assert_eq!(attempt.stage, locall_core::TcpStage::Validated);
+            assert!(attempt.timings.validate_ms.is_some());
+            attempts.push(attempt);
+        }
+    }
+    let tcp = attempts.iter().find(|a| !a.reused).unwrap();
     assert!(tcp.timings.exchange_ms.is_some() && tcp.timings.sync_ms.is_some());
-    assert!(tcp.timings.connect_ms.is_some());
+    assert!(tcp.timings.connect_ms.is_some() && tcp.timings.handshake_ms.is_some());
     assert!(
         tcp.families
             .iter()
@@ -1239,6 +1351,72 @@ async fn services_keep_independent_connections_and_share_a_tcp_carrier() {
     assert_eq!(routing.preference.strategy, PathStrategy::Latency);
     let client = routing.session;
     let server = incoming().await.unwrap().routing.unwrap().session;
+    let fixed = async |addresses: Vec<String>| {
+        for (local, peer) in [(&consumer, &provider_id), (&provider, &consumer_id)] {
+            local
+                .set_device_addresses(peer, addresses.clone())
+                .await
+                .unwrap();
+        }
+    };
+    fixed(vec!["127.0.0.1".into()]).await;
+    let no_v6 = consumer
+        .path_action(&client, PathAction::TryTcp6)
+        .await
+        .unwrap_err();
+    assert_eq!(no_v6.code, "TCP_NO_ADDRESS");
+
+    // A stalled IPv6 dial on one service cannot hold up another service
+    // reusing its live IPv4 carrier.
+    let stall = TcpListener::bind("[::1]:0").await.unwrap();
+    fixed(vec![stall.local_addr().unwrap().to_string()]).await;
+    let tcp_session = consumer
+        .link_history(
+            &provider_id,
+            Some((second_tcp.service_id.clone(), ServiceDirection::Outgoing)),
+        )
+        .await
+        .unwrap()
+        .routing
+        .unwrap()
+        .session;
+    consumer
+        .path_action(&client, PathAction::TryTcp4)
+        .await
+        .unwrap();
+    let previous = outgoing().await.unwrap().tcp_attempt.unwrap();
+    let slow = consumer.path_action(&client, PathAction::TryTcp6);
+    let concurrent = async {
+        let _accepted = stall.accept().await.unwrap();
+        // The service must expose the connected socket while the peer is
+        // still silent, even when another service has a working IPv4 path.
+        let progress = timeout(Duration::from_secs(1), async {
+            loop {
+                let attempt = outgoing().await.unwrap().tcp_attempt.unwrap();
+                if attempt.stage == TcpStage::Connected {
+                    break attempt;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("service did not show the pending TCP handshake");
+        assert_eq!(progress.ip_version, Some(6));
+        assert!(progress.timings.connect_ms.is_some());
+        consumer
+            .path_action(&tcp_session, PathAction::TryTcp4)
+            .await
+            .unwrap()
+    };
+    let reused = tokio::select! {
+        result = slow => panic!("IPv6 unexpectedly finished: {result:?}"),
+        result = timeout(Duration::from_secs(3), concurrent) => result,
+    };
+    reused.expect("reuse was queued behind a stalled TCP dial");
+    let restored = outgoing().await.unwrap().tcp_attempt.unwrap();
+    assert_eq!(restored.at, previous.at);
+    assert!(restored.reused && restored.timings.connect_ms.is_none());
+    fixed(vec![]).await;
     let action = match family {
         Some(6) => PathAction::TryUdp6,
         Some(4) => PathAction::TryUdp4,
@@ -1428,7 +1606,11 @@ async fn services_keep_independent_connections_and_share_a_tcp_carrier() {
     assert!(!provider.measurement_busy().await);
     assert_eq!(measurement.download.active_paths, 4);
     assert_eq!(measurement.upload.active_paths, 4);
-    assert_measured_path(measurement, ConnectionPath::Tcp, SendProfile::Cubic);
+    assert_measured_path(
+        measurement,
+        ConnectionPath::Tcp,
+        [SendProfile::Bbr3, SendProfile::Cubic],
+    );
     for (node, target_mbps) in [(&provider, 35), (&consumer, 50)] {
         let quality = node
             .snapshot()
@@ -1694,7 +1876,7 @@ async fn enabled_entries_recover_without_management_polling() {
             &entry.id,
             UpdateEntry {
                 enabled: Some(false),
-                port: None,
+                ..Default::default()
             },
         )
         .await
@@ -1703,6 +1885,7 @@ async fn enabled_entries_recover_without_management_polling() {
         .update_settings(UpdateSettings {
             transport: Some(UpdateTransport {
                 congestion: Some(Congestion::Cubic),
+                relay_congestion: Some(locall_core::ReliableCongestion::Bbr3),
                 stream_window_mib: Some(12),
                 ..Default::default()
             }),
@@ -1722,6 +1905,14 @@ async fn enabled_entries_recover_without_management_polling() {
     assert!(view.network.network_pending.is_empty());
     let active = view.network.active_transport.unwrap();
     assert_eq!(active.congestion, Congestion::Cubic);
+    assert_eq!(
+        active.tcp_congestion,
+        locall_core::ReliableCongestion::Cubic
+    );
+    assert_eq!(
+        active.relay_congestion,
+        locall_core::ReliableCongestion::Bbr3
+    );
     assert_eq!(active.stream_window_mib, 12);
     assert!(
         view.connections
@@ -1754,7 +1945,7 @@ async fn enabled_entries_recover_without_management_polling() {
             &entry.id,
             UpdateEntry {
                 enabled: Some(true),
-                port: None,
+                ..Default::default()
             },
         )
         .await
@@ -1997,12 +2188,167 @@ async fn multi_port_sharing_keeps_working_entries_and_follows_a_changed_target()
     api_task.abort();
 }
 
+#[tokio::test]
+async fn service_switches_release_ports_without_losing_individual_pauses_or_grants() {
+    use locall_core::{Protocol, UpdateEntry};
+    use tokio::net::UdpSocket;
+
+    let dirs = tempfile::tempdir().unwrap();
+    let provider = node(&dirs.path().join("provider"), "Studio").await;
+    let client = node(&dirs.path().join("client"), "Laptop").await;
+    let (target, echo) = echo_target().await;
+    let service = provider
+        .create_service(CreateService {
+            name: "Duplex".into(),
+            rule: ServiceRule::Service {
+                adapter: None,
+                endpoints: [Protocol::Tcp, Protocol::Udp]
+                    .into_iter()
+                    .map(|protocol| EndpointInput {
+                        protocol,
+                        id: None,
+                        name: None,
+                        target: target.to_string(),
+                        web_url: None,
+                    })
+                    .collect(),
+            },
+            link_mode: LinkMode::Auto,
+            parallel: Default::default(),
+        })
+        .await
+        .unwrap();
+    // The provider leaves UDP free for the target app, even after publishing.
+    let link = provider
+        .create_share_link(CreateShareLink {
+            service_id: service.id.clone(),
+            target_generation: service.target_generation,
+            max_devices: 1,
+            duration: ShareDuration::Day,
+            lan: false,
+        })
+        .await
+        .unwrap();
+    let provider_port = UdpSocket::bind(target).await.unwrap();
+    let port = free_port();
+    let ports = service
+        .endpoints
+        .iter()
+        .map(|ep| EntryPort {
+            endpoint_id: ep.id.clone(),
+            port,
+        })
+        .collect();
+    let used = client.claim_share_link(&link.text, ports).await.unwrap();
+    let [tcp, udp] = used.entries.as_slice() else {
+        panic!("both ports should be available")
+    };
+    let address = &tcp.listen_addr;
+    assert_eq!(address, &udp.listen_addr);
+    drop(provider_port);
+    assert!(UdpSocket::bind(address).await.is_err());
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_u8(42).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        42
+    );
+
+    let serving = |enabled| UpdateService {
+        enabled: Some(enabled),
+        ..Default::default()
+    };
+    let using = |enabled| UpdateEntry {
+        service_enabled: Some(enabled),
+        ..Default::default()
+    };
+    provider
+        .update_service(&service.id, serving(false))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        provider
+            .prepare_open(&client.device_id(), &service.id, &tcp.endpoint_id)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "PROVIDER_DISABLED"
+    );
+    timeout(Duration::from_secs(8), async {
+        while client
+            .entries()
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.provider_enabled)
+        {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(TcpListener::bind(address).await.is_ok());
+    assert!(UdpSocket::bind(address).await.is_ok());
+    client.update_entry(&tcp.id, using(false)).await.unwrap();
+    provider
+        .update_service(&service.id, serving(true))
+        .await
+        .unwrap();
+    client.remote_directory(None, true).await.unwrap();
+    client.stop_runtime().await.unwrap();
+    client.start_runtime().await.unwrap();
+    assert!(
+        client
+            .entries()
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.provider_enabled && !e.service_enabled && e.status == EntryStatus::Stopped)
+    );
+
+    let occupied = UdpSocket::bind(address).await.unwrap();
+    let blocked = client.update_entry(&udp.id, using(true)).await.unwrap();
+    assert_eq!(blocked.last_error.unwrap().code, "PORT_IN_USE");
+    assert!(TcpListener::bind(address).await.is_err());
+    client
+        .update_entry(
+            &tcp.id,
+            UpdateEntry {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.update_entry(&udp.id, using(false)).await.unwrap();
+    drop(occupied);
+    assert!(UdpSocket::bind(address).await.is_ok());
+    let restored = client.update_entry(&tcp.id, using(true)).await.unwrap();
+    assert!(!restored.enabled);
+    assert!(TcpListener::bind(address).await.is_ok());
+    assert!(UdpSocket::bind(address).await.is_err());
+    assert!(provider.share_links(None).await.unwrap()[0].claims[0].active);
+    client.stop_runtime().await.unwrap();
+    provider.stop_runtime().await.unwrap();
+    echo.abort();
+}
+
 // Both nodes share a host. An application must acquire the entire port group
 // on one loopback alias, including ports not yet listening on the provider.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn application_group_routes_two_udp_sources_and_withdraws_on_revoke() {
-    use locall_core::{AdapterBinding, PathAction, Protocol};
+    use locall_core::{AdapterBinding, PathAction, Protocol, UpdateEntry};
     use tokio::net::UdpSocket;
     let directories = tempfile::tempdir().unwrap();
     let provider = node(&directories.path().join("server"), "提供方").await;
@@ -2153,9 +2499,22 @@ async fn application_group_routes_two_udp_sources_and_withdraws_on_revoke() {
         .unwrap();
     assert_eq!(&data[..len], b"ack");
 
-    client.stop_runtime().await.unwrap();
+    let switch = |enabled| UpdateEntry {
+        service_enabled: Some(enabled),
+        ..Default::default()
+    };
+    client
+        .update_entry(&group[1].id, switch(false))
+        .await
+        .unwrap();
+    assert!(TcpListener::bind(local).await.is_ok());
     let occupied = UdpSocket::bind(local).await.unwrap();
+    client.stop_runtime().await.unwrap();
     client.start_runtime().await.unwrap();
+    client
+        .update_entry(&group[0].id, switch(true))
+        .await
+        .unwrap();
     timeout(Duration::from_secs(6), async {
         loop {
             if client.entries().await.unwrap().iter().all(|e| {
@@ -2172,8 +2531,16 @@ async fn application_group_routes_two_udp_sources_and_withdraws_on_revoke() {
     .unwrap();
     assert!(TcpStream::connect(local).await.is_err());
     drop(occupied);
-    let recovered = client.use_shared_service(request()).await.unwrap();
-    assert_eq!(recovered.entries[0].listen_addr, *local);
+    let toggle = |enabled| UpdateEntry {
+        enabled: Some(enabled),
+        ..Default::default()
+    };
+    let recovered = client
+        .update_entry(&group[1].id, toggle(true))
+        .await
+        .unwrap();
+    assert_eq!(recovered.id, group[1].id);
+    assert_eq!(recovered.listen_addr, *local);
     provider
         .update_service(
             &service.id,
@@ -2253,6 +2620,41 @@ async fn application_group_routes_two_udp_sources_and_withdraws_on_revoke() {
     .await
     .expect("entry group was not withdrawn");
     assert_eq!(provider.snapshot().await.unwrap().active_flows, 0);
+
+    // The provider replaces the paused app while this device is offline.
+    share(&provider, &updated, &client.device_id()).await;
+    let paused = client.use_shared_service(request()).await.unwrap().entries;
+    let id = &paused[0].id;
+    client.update_entry(id, toggle(false)).await.unwrap();
+    client.stop_runtime().await.unwrap();
+    let replacement = provider
+        .update_service(
+            &updated.id,
+            UpdateService {
+                rule: Some(port_rule(tcp.to_string(), None)),
+                expected_revocations: Some([client.device_id()].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    share(&provider, &replacement, &client.device_id()).await;
+    client
+        .set_device_addresses(
+            &provider.device_id(),
+            decode_invitation(&invite.text)
+                .unwrap()
+                .endpoint
+                .ip_addrs()
+                .map(ToString::to_string)
+                .collect(),
+        )
+        .await
+        .unwrap();
+    client.start_runtime().await.unwrap();
+    let error = client.update_entry(id, toggle(true)).await.unwrap_err();
+    assert_eq!(error.code, "ENDPOINT_CHANGED");
+    assert!(client.entries().await.unwrap().is_empty());
     client.stop_runtime().await.unwrap();
     provider.stop_runtime().await.unwrap();
     echo.abort();

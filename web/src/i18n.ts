@@ -61,6 +61,12 @@ export function messageText(message: string, fallback = message): string {
   return (i18n.getResource(i18n.resolvedLanguage!, 'messages', id, { keySeparator: false }) ?? id) + message.slice(id.length);
 }
 
+export function tcpAdvice(code?: string): string | undefined {
+  if (code && Object.hasOwn(enShared.tcpAdvice, code)) {
+    return i18n.getResource(i18n.resolvedLanguage!, 'tcpAdvice', code, { keySeparator: false });
+  }
+}
+
 export function channelName(adapter: string | null | undefined, name: string | null | undefined): string | null | undefined {
   if (adapter !== 'sunshine' || !name || !Object.hasOwn(enShared.sunshine, name)) return name;
   return i18n.getResource(i18n.resolvedLanguage!, 'sunshine', name) ?? name;

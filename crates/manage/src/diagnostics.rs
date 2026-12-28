@@ -29,6 +29,7 @@ struct DiagnosticNode {
 struct DiagnosticService {
     id: String,
     name: String,
+    enabled: bool,
     kind: ServiceKind,
     link_mode: LinkMode,
     parallel: locall_core::Parallelism,
@@ -53,6 +54,8 @@ struct DiagnosticEntry {
     endpoint_id: String,
     listen_addr: String,
     enabled: bool,
+    service_enabled: bool,
+    provider_enabled: bool,
     status: EntryStatus,
     access: EntryAccess,
     link_mode: Option<LinkMode>,
@@ -94,6 +97,8 @@ impl Diagnostics {
                 endpoint_id: view.entry.endpoint_id,
                 listen_addr: view.entry.listen_addr,
                 enabled: view.entry.enabled,
+                service_enabled: view.entry.service_enabled,
+                provider_enabled: view.entry.provider_enabled,
                 status: view.entry.status,
                 access: view.access,
                 link_mode: view.link_mode,
@@ -108,6 +113,7 @@ impl Diagnostics {
             .map(|service| DiagnosticService {
                 id: service.id,
                 name: service.name,
+                enabled: service.enabled,
                 kind: service.kind,
                 link_mode: service.link_mode,
                 parallel: service.parallel,

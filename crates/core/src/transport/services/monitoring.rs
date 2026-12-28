@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -16,8 +16,10 @@ use crate::{
 /// Observations for one device, service and direction in this forwarding run.
 #[derive(Default)]
 pub(super) struct Activity {
+    pub(super) tcp: super::tcp::ServiceTcp,
     sent: AtomicU64,
     received: AtomicU64,
+    last_received_at: AtomicI64,
     progress: Mutex<Progress>,
 }
 
@@ -43,6 +45,21 @@ impl Activity {
 
     pub(super) fn received(&self, bytes: usize) {
         self.received.fetch_add(bytes as u64, Ordering::Relaxed);
+        let now = now_ms();
+        let previous = self.last_received_at.swap(now, Ordering::Relaxed);
+        // Keep normal reads lock-free. Only whole-second gaps spanning a
+        // recorded path loss belong in the timeline.
+        if previous != 0 && now - previous >= 1000 {
+            self.progress
+                .lock()
+                .unwrap()
+                .history
+                .received_after_gap(previous, now);
+        }
+    }
+
+    pub(super) fn idle(&self) {
+        self.last_received_at.store(0, Ordering::Relaxed);
     }
 
     pub(super) fn attempt(&self, endpoint_id: &str, error: Option<CoreError>) {
@@ -61,7 +78,10 @@ impl Activity {
     }
 
     pub(super) fn history(&self) -> crate::LinkHistory {
-        self.progress.lock().unwrap().history.snapshot()
+        let mut snapshot = self.progress.lock().unwrap().history.snapshot();
+        let since = snapshot.now - crate::transport::links::WINDOW_MS;
+        snapshot.tcp_attempt = self.tcp.snapshot(since);
+        snapshot
     }
 
     pub(super) fn reset_counters(&self) {

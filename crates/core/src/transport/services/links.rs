@@ -10,7 +10,7 @@ use crate::{
 use futures_util::StreamExt;
 use iroh::{
     Endpoint, RelayUrl, TransportAddr, Watcher,
-    endpoint::{Path, PathEventStream, PathId, Side},
+    endpoint::{Path, PathId, Side},
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -18,9 +18,9 @@ use tokio::{
 };
 
 use super::super::{
-    carrier::{Carrier, SocketPath},
+    carrier::Carrier,
     infrastructure::Infrastructure,
-    links::{Candidate, local_egress, open_paths, path_changes},
+    links::{Candidate, DirectPath, open_paths, path_changes},
     peers::backoff,
     tcp::{PREPARE_WAIT, TcpSubscription},
     tcp_link_unavailable,
@@ -60,13 +60,18 @@ impl Route {
         }
     }
 
-    pub(super) fn same_exit(&self, exit: &LocalEgress) -> bool {
+    pub(super) fn same_primary(&self, other: &Self) -> bool {
+        self.id == other.id && self.same_exit(&other.exit)
+    }
+
+    fn same_exit(&self, exit: &LocalEgress) -> bool {
         self.exit.identity() == exit.identity()
     }
 }
 
 pub(super) struct Routing {
     pub(super) id: String,
+    pub(super) tcp_plan: bool,
     pub(super) changes: Mutex<Option<u64>>,
     pub(super) state: watch::Sender<Decision>,
     network: Network,
@@ -79,14 +84,13 @@ pub(super) struct Decision {
     pub(super) trials: Vec<PathId>,
     preference: PathPreference,
     probes: Option<Probes>,
-    tcp: Option<PathId>,
+    pub(super) tcp: Vec<PathId>,
     /// Validated (primary, member) IDs belong only to this service connection.
     joined: Vec<(PathId, PathId)>,
     pub(super) port_retry: Option<Instant>,
     disconnected: Vec<RelayUrl>,
     relay_open: bool,
     seek_tcp: bool,
-    try_until: Option<Instant>,
 }
 
 // A request has no path ID until validation finishes. Only live IDs remain
@@ -105,6 +109,11 @@ impl PathPreference {
     }
 }
 
+struct Selection {
+    primary: Option<(PathId, ConnectionPath)>,
+    direct: Vec<PathId>,
+}
+
 impl Decision {
     fn preserve(&mut self, base: PathId, kind: ConnectionPath) {
         let probes = self.probes.get_or_insert_with(|| Probes {
@@ -114,6 +123,11 @@ impl Decision {
         });
         probes.pending.retain(|&(path, _)| path != kind);
         let budget = if kind == ConnectionPath::Tcp {
+            for &id in &self.tcp {
+                if id != base && !probes.paths.contains(&id) {
+                    probes.paths.push(id);
+                }
+            }
             PREPARE_WAIT
         } else {
             CONNECT_WAIT
@@ -158,17 +172,29 @@ impl Decision {
         }
         match path {
             Candidate::Udp(_) => true,
-            Candidate::UdpPort(_) => self.trials.contains(&id),
-            Candidate::Tcp => self.tcp == Some(id),
+            Candidate::UdpPort(..) => self.trials.contains(&id),
+            Candidate::Tcp(_) => self.tcp.contains(&id),
             Candidate::Relay(url) => !self.disconnected.contains(url),
         }
+    }
+
+    pub(super) fn needs_tcp(&self, mode: LinkMode) -> bool {
+        mode.allows(ConnectionPath::Tcp)
+            && (self.missing_tcp_pin().is_some()
+                || (self.tcp.is_empty() && (mode == LinkMode::Tcp || self.wants_tcp())))
+    }
+
+    pub(super) fn missing_tcp_pin(&self) -> Option<bool> {
+        let pin = self.preference.pinned.as_ref()?;
+        (pin.path == ConnectionPath::Tcp && self.preference.manual_id().is_none())
+            .then_some(pin.ip_version?)
+            .map(|v| v == 6)
     }
 
     fn wants_tcp(&self) -> bool {
         self.seek_tcp
             || (self.preference.strategy == PathStrategy::Tcp
                 && self.preference.manual_id().is_none())
-            || self.try_until.is_some_and(|until| until > Instant::now())
             || self
                 .preference
                 .pinned
@@ -178,14 +204,11 @@ impl Decision {
 
     // Rank only paths the provider permits. A short-lived override expires on
     // path loss, while a pin follows its target onto a new QUIC path ID.
-    fn select(
-        &mut self,
-        mode: LinkMode,
-        paths: impl Iterator<Item = (PathId, Candidate)>,
-    ) -> Option<(PathId, ConnectionPath)> {
+    fn select(&mut self, mode: LinkMode, paths: &[(PathId, Candidate)]) -> Selection {
         let pref = &self.preference;
+        let mut direct = Vec::new();
         self.relay_open = false;
-        let mut direct = false;
+        let mut udp_open = false;
         let mut base = None;
         let mut probed = Vec::new();
         if let Some(probes) = &mut self.probes {
@@ -196,13 +219,17 @@ impl Decision {
         let mut temporary = None;
         let mut pinned = None;
         let mut automatic = None;
-        for (id, path) in paths {
+        for &(id, ref path) in paths {
             let kind = path.kind();
-            if !mode.allows(kind) || !self.available(id, &path) {
+            if !mode.allows(kind) || !self.available(id, path) {
                 continue;
             }
-            self.relay_open |= kind == ConnectionPath::Relay;
-            direct |= kind == ConnectionPath::Direct;
+            if kind == ConnectionPath::Relay {
+                self.relay_open = true;
+            } else {
+                direct.push(id);
+                udp_open |= kind == ConnectionPath::Direct;
+            }
             let candidate = (id, kind);
             if let Some(probes) = &mut self.probes {
                 if probes.base == id {
@@ -227,7 +254,10 @@ impl Decision {
             }
             if let Some(pin) = &pref.pinned {
                 let exact = pref.pinned_id.as_ref().is_some_and(matches);
-                if exact || path.target() == *pin {
+                if exact
+                    || path.target() == *pin
+                    || (kind == ConnectionPath::Tcp && pin.path == kind && pin.ip_version.is_none())
+                {
                     let rank = (!exact, id);
                     if pinned.is_none_or(|(best, _)| rank < best) {
                         pinned = Some((rank, candidate));
@@ -257,7 +287,7 @@ impl Decision {
         if adaptive.is_none() {
             self.preference.adaptive = None;
         }
-        self.seek_tcp = !direct
+        self.seek_tcp = !udp_open
             && manual.is_none()
             && (!self.relay_open || self.preference.strategy != PathStrategy::Relay);
         let choice = manual.or(adaptive).or(default);
@@ -267,7 +297,10 @@ impl Decision {
                 && base.is_some()
                 && choice.is_some_and(|(id, _)| probes.paths.contains(&id))
             {
-                return base;
+                return Selection {
+                    primary: base,
+                    direct,
+                };
             }
             if base.is_none()
                 || choice != base
@@ -276,13 +309,21 @@ impl Decision {
                 self.probes = None;
             }
         }
-        choice
+        Selection {
+            primary: choice,
+            direct,
+        }
     }
 }
 
 impl Routing {
-    pub(super) fn new(preference: PathPreference, runtime: &super::TransportRuntime) -> Self {
+    pub(super) fn new(
+        preference: PathPreference,
+        tcp_plan: bool,
+        runtime: &super::TransportRuntime,
+    ) -> Self {
         Self {
+            tcp_plan,
             network: runtime.network.clone(),
             carrier: runtime.carrier.clone(),
             endpoint: runtime.endpoint.clone(),
@@ -298,32 +339,6 @@ impl Routing {
     pub(super) fn preference(&self) -> PathPreference {
         self.state.borrow().preference.clone()
     }
-
-    fn exit(&self, path: Path<'_>) -> LocalEgress {
-        local_egress(
-            &self.network,
-            |remote| {
-                self.carrier
-                    .path(remote)
-                    .map(|socket| (socket.local_addr.ip(), socket.peer_addr))
-            },
-            &path,
-        )
-    }
-
-    pub(super) fn request_tcp(&self) {
-        self.state
-            .send_modify(|s| s.try_until = Some(Instant::now() + PREPARE_WAIT));
-    }
-
-    pub(super) async fn tcp_path(&self) -> Result<PathId> {
-        let mut decisions = self.state.subscribe();
-        let ready = decisions
-            .wait_for(|s| s.tcp.is_some())
-            .await
-            .map_err(|_| tcp_link_unavailable())?;
-        ready.tcp.ok_or_else(tcp_link_unavailable)
-    }
 }
 
 pub(super) struct SessionPaths {
@@ -332,15 +347,38 @@ pub(super) struct SessionPaths {
     pub(super) local_egress: Option<LocalEgress>,
 }
 
+pub(super) struct SelectablePath {
+    pub(super) id: PathId,
+    pub(super) target: PathTarget,
+    pub(super) selected: bool,
+}
+
 impl Session {
     pub(super) fn candidate(&self, path: &Path<'_>) -> Option<Candidate> {
-        Candidate::resolve(path.remote_addr(), Some(&self.routing.carrier))
+        Candidate::resolve(path, |addr| self.routing.carrier.socket_addrs(addr))
     }
 
-    fn selectable(&self, state: &Decision, path: &Path<'_>) -> Option<ConnectionPath> {
+    fn selectable(&self, state: &Decision, path: &Path<'_>) -> Option<Candidate> {
         let candidate = self.candidate(path)?;
         let kind = candidate.kind();
-        (self.link.mode.allows(kind) && state.available(path.id(), &candidate)).then_some(kind)
+        (self.link.mode.allows(kind) && state.available(path.id(), &candidate)).then_some(candidate)
+    }
+
+    pub(super) fn selectable_paths(&self) -> Vec<SelectablePath> {
+        let state = self.routing.state.borrow();
+        let primary = self.path.borrow().as_ref().map(|r| r.id);
+        self.connection
+            .paths()
+            .iter()
+            .filter_map(|path| {
+                let candidate = self.selectable(&state, &path)?;
+                Some(SelectablePath {
+                    id: path.id(),
+                    target: candidate.target(),
+                    selected: Some(path.id()) == primary,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn preserve_route(&self, probe: ConnectionPath) {
@@ -393,7 +431,7 @@ impl Session {
                 .filter_map(|p| {
                     Some((
                         p.id(),
-                        self.selectable(&state, &p)?,
+                        self.selectable(&state, &p)?.kind(),
                         p.rtt().as_secs_f64() * 1000.,
                     ))
                 }),
@@ -418,24 +456,19 @@ impl Session {
 
     pub(super) fn has_path(&self, kind: ConnectionPath) -> bool {
         let state = self.routing.state.borrow();
-        self.connection
-            .paths()
-            .iter()
-            .any(|p| self.selectable(&state, &p) == Some(kind))
+        self.connection.paths().iter().any(|p| {
+            self.selectable(&state, &p)
+                .is_some_and(|c| c.kind() == kind)
+        })
     }
 
-    pub(super) fn udp_paths(&self) -> Vec<PathId> {
+    pub(super) fn direct_paths(&self, routes: &mut Vec<(DirectPath, bool)>) {
         let state = self.routing.state.borrow();
         let primary = self.path.borrow().as_ref().map(|r| r.id);
-        let mut paths: Vec<_> = self
-            .connection
-            .paths()
-            .iter()
-            .filter(|p| self.selectable(&state, p) == Some(ConnectionPath::Direct))
-            .map(|p| p.id())
-            .collect();
-        paths.sort_by_key(|&id| Some(id) != primary);
-        paths
+        routes.extend(self.connection.paths().iter().filter_map(|path| {
+            let direct = self.selectable(&state, &path)?.direct()?;
+            Some((direct, Some(path.id()) == primary))
+        }));
     }
 
     pub(super) fn routes(&self) -> SessionPaths {
@@ -443,7 +476,7 @@ impl Session {
         let selected = self.path.borrow();
         let paths = open_paths(
             &self.connection,
-            Some(&self.routing.carrier),
+            |addr| self.routing.carrier.socket_addrs(addr),
             |path, candidate| {
                 let active = selected.as_ref().is_some_and(|r| r.id == path.id());
                 let available = state.available(path.id(), candidate);
@@ -451,18 +484,18 @@ impl Session {
                     return None;
                 }
                 let client_port = match candidate {
-                    Candidate::Udp(peer) if self.connection.side() == Side::Server => {
-                        Some(peer.port())
+                    Candidate::Udp(path) if self.connection.side() == Side::Server => {
+                        Some(path.peer.port())
                     }
-                    Candidate::Udp(peer) => self
+                    Candidate::Udp(path) => self
                         .routing
                         .endpoint
                         .bound_sockets()
                         .into_iter()
-                        .find(|a| a.is_ipv4() == peer.is_ipv4())
+                        .find(|a| a.is_ipv4() == path.peer.is_ipv4())
                         .map(|addr| addr.port()),
-                    Candidate::UdpPort(local) => Some(local.port()),
-                    Candidate::Tcp | Candidate::Relay(_) => None,
+                    Candidate::UdpPort(_, port) => Some(*port),
+                    Candidate::Tcp(_) | Candidate::Relay(_) => None,
                 };
                 Some((
                     active,
@@ -493,16 +526,6 @@ impl Session {
             open_paths: paths,
             local_egress: selected.as_ref().map(|route| route.exit.clone()),
         }
-    }
-
-    pub(super) fn needs_tcp(&self) -> bool {
-        let state = self.routing.state.borrow();
-        state.tcp.is_none()
-            && match self.link.mode {
-                LinkMode::Tcp => true,
-                LinkMode::Auto => state.wants_tcp(),
-                LinkMode::Udp | LinkMode::Relay => false,
-            }
     }
 
     pub(super) fn unavailable(&self) -> CoreError {
@@ -579,6 +602,9 @@ impl Session {
             if !self.reselect(&mut proposal, tracker, update) {
                 return false;
             }
+            if let Some(choice) = &proposal.preference.adaptive {
+                self.quality.lock().unwrap().selected(choice);
+            }
             *state = proposal;
             true
         });
@@ -598,20 +624,24 @@ impl Session {
         let paths = self.connection.paths();
         state.trials.retain(|&id| paths.get(id).is_some());
         state.joined.retain(|&(_, id)| paths.get(id).is_some());
-        let next = state
-            .select(
-                self.link.mode,
-                paths
-                    .iter()
-                    .filter_map(|path| Some((path.id(), self.candidate(&path)?))),
-            )
-            .or_else(|| {
-                // Keep a working additional socket usable while the primary recovers.
-                state
-                    .joined
-                    .iter()
-                    .find_map(|&(_, id)| Some((id, self.candidate(&paths.get(id)?)?.kind())))
-            });
+        let candidates: Vec<_> = paths
+            .iter()
+            .filter_map(|path| Some((path.id(), self.candidate(&path)?)))
+            .collect();
+        let candidate = |id| {
+            candidates
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map(|(_, path)| path)
+        };
+        let selection = state.select(self.link.mode, &candidates);
+        let next = selection.primary.or_else(|| {
+            // Keep a working additional socket usable while the primary recovers.
+            state
+                .joined
+                .iter()
+                .find_map(|&(_, id)| Some((id, candidate(id)?.kind())))
+        });
         if let RouteUpdate::Require(id) = update
             && next.is_none_or(|(path, _)| path.to_string() != id)
         {
@@ -620,7 +650,7 @@ impl Session {
         let current = self.path.borrow().clone();
         let same_primary = current.as_ref().map(|r| (r.id, r.path)) == next;
         let route = if let Some((id, path)) = next {
-            let Some(primary) = paths.get(id) else {
+            let Some(primary) = candidate(id) else {
                 return false;
             };
             let unchanged = current
@@ -639,7 +669,7 @@ impl Session {
                 id,
                 path,
                 reason: state.reason(self.link.mode, path),
-                exit: self.routing.exit(primary),
+                exit: primary.exit(&self.routing.network),
                 sender,
                 needs_ports: path != ConnectionPath::Relay
                     && !state.is_member(id)
@@ -649,9 +679,9 @@ impl Session {
         } else {
             None
         };
-        if route == current {
-            return true;
-        }
+        let checks = route
+            .as_ref()
+            .and_then(|r| r.failover_checks(state.relay_open, &selection.direct));
         if !same_primary {
             self.datagrams
                 .set_path(&self.connection, route.as_ref().map(|r| r.id));
@@ -664,7 +694,18 @@ impl Session {
         let reset = !same_primary || pair.is_some_and(|(old, new)| !old.same_exit(&new.exit));
         let policy = pair.is_some_and(|(old, new)| old.reason != new.reason);
         let ports_changed = pair.is_some_and(|(old, new)| old.members != new.members);
-        self.path.send_replace(route);
+        let changed = route != current;
+        if changed {
+            self.path.send_replace(route);
+        }
+        {
+            let mut usage = self.usage.lock().unwrap();
+            usage.failover_checks = checks;
+            self.refresh_liveness(&mut usage);
+        }
+        if !changed {
+            return true;
+        }
         if reset {
             state.port_retry = None;
             self.quality
@@ -717,32 +758,11 @@ impl Session {
     // One path decision per session, shared by forwarding, probes and status.
     pub(super) async fn watch_paths(
         &self,
-        routes: Option<TcpSubscription>,
+        mut routes: Option<TcpSubscription>,
         infrastructure: &Infrastructure,
     ) {
         let mut events = self.connection.path_events();
-        let Some(mut routes) = routes else {
-            return self.watch_route(None, infrastructure, &mut events).await;
-        };
-        loop {
-            let route = routes.borrow_and_update().clone();
-            tokio::select! {
-                _ = self.watch_route(route, infrastructure, &mut events) => return,
-                changed = routes.changed() => if changed.is_err() { return },
-            }
-        }
-    }
-
-    async fn watch_route(
-        &self,
-        route: Option<SocketPath>,
-        infrastructure: &Infrastructure,
-        events: &mut PathEventStream,
-    ) {
-        let remote = route
-            .as_ref()
-            .map(|r| TransportAddr::Custom(r.remote.clone()));
-        let mut paths = path_changes(events);
+        let mut paths = path_changes(&mut events);
         let mut homes = self.routing.endpoint.home_relay_status();
         let monitor = async {
             loop {
@@ -752,19 +772,19 @@ impl Session {
                         Some(Some((id, reason))) => RouteUpdate::Retired(id, reason),
                         Some(None) => RouteUpdate::Refresh,
                     },
+                    result = async { routes.as_mut().unwrap().changed().await }, if routes.is_some() => {
+                        if result.is_err() { return; }
+                        RouteUpdate::Refresh
+                    }
                     next = homes.updated(), if self.link.mode.allows(ConnectionPath::Relay) => {
                         if next.is_err() { return; }
                         RouteUpdate::Refresh
                     },
                 };
                 self.routing.state.send_modify(|state| {
-                    state.tcp = remote.as_ref().and_then(|addr| {
-                        self.connection
-                            .paths()
-                            .iter()
-                            .find(|p| p.remote_addr() == addr)
-                            .map(|p| p.id())
-                    });
+                    if let Some(routes) = &mut routes {
+                        state.tcp = routes.track(&self.connection);
+                    }
                     // A disconnected home is known to be down before QUIC retires its path.
                     state.disconnected = homes
                         .get()
@@ -789,58 +809,7 @@ impl Session {
         let client = self.connection.side() == Side::Client;
         tokio::select! {
             _ = monitor => (),
-            _ = async { if let Some(route) = route.as_ref() { self.attach_tcp(route).await } }, if client && route.is_some() => (),
             _ = self.restore_relay(infrastructure), if client && self.link.mode.allows(ConnectionPath::Relay) => (),
-        }
-    }
-
-    // The peer carrier can outlive a single QUIC path. Revalidate on this
-    // connection without tearing down the other services sharing the carrier.
-    async fn attach_tcp(&self, route: &SocketPath) {
-        let mut paths = self.connection.paths_stream();
-        let mut decisions = self.routing.state.subscribe();
-        let remote = TransportAddr::Custom(route.remote.clone());
-        let existing = self
-            .connection
-            .paths()
-            .iter()
-            .find(|path| path.remote_addr() == &remote)
-            .map(|path| path.id());
-        if let Some(id) = existing
-            && paths.wait_closed(id).await.is_none()
-        {
-            return;
-        }
-        for delay in backoff() {
-            if self.link.mode == LinkMode::Auto
-                && decisions.wait_for(Decision::wants_tcp).await.is_err()
-            {
-                return;
-            }
-            let start = Instant::now();
-            let opened = self
-                .connection
-                .open_custom_path(route.local.clone(), route.remote.clone())
-                .await;
-            {
-                let mut validation = self.tcp_validation.lock().unwrap();
-                if validation
-                    .as_ref()
-                    .is_none_or(|a| a.stage != crate::TcpStage::Skipped)
-                {
-                    *validation =
-                        Some(crate::TcpAttempt::ready(route).validation(start, opened.is_ok()));
-                }
-            }
-            match opened {
-                Ok(id) => {
-                    if paths.wait_closed(id).await.is_none() {
-                        return;
-                    }
-                }
-                Err(error) => tracing::debug!(%error, "TCP path validation failed"),
-            }
-            tokio::time::sleep(delay).await;
         }
     }
 }
@@ -849,12 +818,16 @@ impl Session {
 mod tests {
     use super::*;
 
+    fn udp(addr: &str) -> Candidate {
+        Candidate::Udp(DirectPath {
+            local: None,
+            peer: addr.parse().unwrap(),
+        })
+    }
+
     #[test]
     fn relay_preference_falls_back_while_relay_only_waits() {
-        let direct = (
-            PathId::from(0u32),
-            Candidate::Udp("[::1]:5000".parse().unwrap()),
-        );
+        let direct = (PathId::from(0u32), udp("[::1]:5000"));
         let relay = (
             PathId::from(1u32),
             Candidate::Relay("https://relay.example.com/".parse().unwrap()),
@@ -862,9 +835,7 @@ mod tests {
         let mut decision = Decision::default();
         decision.preference.strategy = PathStrategy::Relay;
         let choose = |decision: &mut Decision, mode, paths: Vec<_>| {
-            decision
-                .select(mode, paths.into_iter())
-                .map(|(_, path)| path)
+            decision.select(mode, &paths).primary.map(|(_, path)| path)
         };
         assert_eq!(
             choose(&mut decision, LinkMode::Auto, vec![direct.clone()]),
@@ -883,7 +854,7 @@ mod tests {
     #[test]
     fn tcp_preference_prepares_both_backups_and_preserves_manual_checks() {
         use ConnectionPath::{Direct, Relay};
-        let udp = (PathId::ZERO, Candidate::Udp("[::1]:5000".parse().unwrap()));
+        let udp = (PathId::ZERO, udp("[::1]:5000"));
         let relay = (
             PathId::from(1u32),
             Candidate::Relay("https://relay.example.com/".parse().unwrap()),
@@ -891,58 +862,55 @@ mod tests {
         let mut decision = Decision::default();
         decision.preference.strategy = PathStrategy::Tcp;
         assert_eq!(
-            decision.select(LinkMode::Auto, [udp.clone()].into_iter()),
+            decision
+                .select(LinkMode::Auto, std::slice::from_ref(&udp))
+                .primary,
             Some((udp.0, Direct))
         );
         assert!(decision.wants_tcp() && decision.needs_relay(LinkMode::Auto));
         decision.preserve(udp.0, Relay);
-        let both = || [udp.clone(), relay.clone()].into_iter();
+        let both = [udp.clone(), relay.clone()];
         assert_eq!(
-            decision.select(LinkMode::Auto, both()),
+            decision.select(LinkMode::Auto, &both).primary,
             Some((udp.0, Direct))
         );
         // A subsequent TCP check must not promote the just-probed relay.
         decision.preserve(udp.0, ConnectionPath::Tcp);
         assert_eq!(
-            decision.select(LinkMode::Auto, both()),
+            decision.select(LinkMode::Auto, &both).primary,
             Some((udp.0, Direct))
         );
         // A recovered relay gets a new ID and can take over normally.
         let recovered = PathId::from(2u32);
         assert_eq!(
-            decision.select(
-                LinkMode::Auto,
-                [udp.clone(), (recovered, relay.1.clone())].into_iter()
-            ),
+            decision
+                .select(LinkMode::Auto, &[udp.clone(), (recovered, relay.1.clone())])
+                .primary,
             Some((recovered, Relay))
         );
         assert!(decision.probes.is_none());
         assert!(decision.wants_tcp() && decision.is_fallback(LinkMode::Auto, Relay));
-        assert_eq!(decision.select(LinkMode::Tcp, both()), None);
+        assert_eq!(decision.select(LinkMode::Tcp, &both).primary, None);
     }
 
     #[test]
     fn probing_keeps_the_business_path_until_it_is_lost() {
-        let v4 = (
-            PathId::from(2u32),
-            Candidate::Udp("127.0.0.1:7000".parse().unwrap()),
-        );
-        let v6 = (
-            PathId::from(1u32),
-            Candidate::Udp("[::1]:7000".parse().unwrap()),
-        );
+        let v4 = (PathId::from(2u32), udp("127.0.0.1:7000"));
+        let v6 = (PathId::from(1u32), udp("[::1]:7000"));
         let mut decision = Decision::default();
         decision.preserve(v4.0, ConnectionPath::Direct);
         assert_eq!(
             decision
-                .select(LinkMode::Auto, [v4.clone(), v6.clone()].into_iter())
+                .select(LinkMode::Auto, &[v4.clone(), v6.clone()])
+                .primary
                 .unwrap()
                 .0,
             v4.0
         );
         assert_eq!(
             decision
-                .select(LinkMode::Auto, [v6.clone()].into_iter())
+                .select(LinkMode::Auto, std::slice::from_ref(&v6))
+                .primary
                 .unwrap()
                 .0,
             v6.0
@@ -952,15 +920,15 @@ mod tests {
         decision.preserve(v4.0, ConnectionPath::Direct);
         decision.probes.as_mut().unwrap().pending[0].1 = Instant::now();
         assert_eq!(
-            decision.select(LinkMode::Auto, [v4, v6].into_iter()),
+            decision.select(LinkMode::Auto, &[v4, v6]).primary,
             Some((PathId::from(1u32), ConnectionPath::Direct))
         );
     }
 
     #[test]
     fn a_pin_returns_after_fallback_and_never_overrides_policy() {
-        let v4 = Candidate::Udp("127.0.0.1:7000".parse().unwrap());
-        let v6 = Candidate::Udp("[::1]:7001".parse().unwrap());
+        let v4 = udp("127.0.0.1:7000");
+        let v6 = udp("[::1]:7001");
         let relay = Candidate::Relay("https://relay.example.com/".parse().unwrap());
         let mut decision = Decision::default();
         decision.preference.pinned = Some(v6.target());
@@ -970,7 +938,8 @@ mod tests {
         let restored = (PathId::from(3u32), v6);
         for (alternative, expected) in [(original, 2u32), (backup.clone(), 0), (restored, 3)] {
             let route = decision
-                .select(LinkMode::Auto, [direct.clone(), alternative].into_iter())
+                .select(LinkMode::Auto, &[direct.clone(), alternative])
+                .primary
                 .unwrap();
             assert_eq!(route.0, PathId::from(expected));
         }
@@ -978,22 +947,23 @@ mod tests {
         // port on the client and a native IP on the server, possibly behind NAT.
         let id = PathId::from(4u32);
         let select = |decision: &mut Decision, path| {
-            decision.select(LinkMode::Auto, [direct.clone(), (id, path)].into_iter())
+            decision
+                .select(LinkMode::Auto, &[direct.clone(), (id, path)])
+                .primary
         };
-        let trial = Candidate::UdpPort("[::1]:8100".parse().unwrap());
+        let trial = Candidate::UdpPort(
+            DirectPath::socket("[::1]:8100".parse().unwrap(), "[::1]:8200".parse().unwrap()),
+            8100,
+        );
         assert_eq!(select(&mut decision, trial.clone()).unwrap().0, direct.0);
         let mut peer = decision.clone();
         decision.trials.push(id);
-        let seen_by_peer = Candidate::Udp("[::1]:8200".parse().unwrap());
+        let seen_by_peer = udp("[::1]:8200");
         assert_eq!(select(&mut peer, seen_by_peer.clone()).unwrap().0, id);
         assert_eq!(select(&mut decision, trial).unwrap().0, id);
         // The server must exclude a port once identified as an aggregate member.
         peer.joined.push((PathId::from(3u32), id));
         assert_eq!(select(&mut peer, seen_by_peer).unwrap().0, direct.0);
-        assert!(
-            decision
-                .select(LinkMode::Udp, [backup].into_iter())
-                .is_none()
-        );
+        assert!(decision.select(LinkMode::Udp, &[backup]).primary.is_none());
     }
 }

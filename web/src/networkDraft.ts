@@ -1,10 +1,14 @@
 import type { components } from './api/schema';
-import type { Settings } from './api/types';
+import type { Egress, Settings } from './api/types';
 
 export const defaultDirectPort = 13132;
 
+export const canMapPort = (policy: Egress) => policy.mode === 'system' ||
+  (policy.mode === 'prefer_physical' && (!policy.cellular || policy.cellular === 'auto'));
+
 export const automaticTransport: components['schemas']['TransportSettings'] = {
-  congestion: 'auto', stream_window_mib: 0, receive_window_mib: 0, send_window_mib: 0,
+  congestion: 'auto', tcp_congestion: 'auto', relay_congestion: 'auto',
+  stream_window_mib: 0, receive_window_mib: 0, send_window_mib: 0,
   upload_mbps: 0, download_mbps: 0, loss_compensation: true,
 };
 
@@ -34,28 +38,48 @@ const lines = (text: string) => text.split('\n').map((item) => item.trim()).filt
 type NetworkDraft = ReturnType<typeof networkValues>;
 type Dirty = (field: keyof NetworkDraft | `transport.${keyof NetworkDraft['transport']}`) => boolean;
 
+function edited<T extends object>(values: T, dirty: (key: keyof T) => boolean): Partial<T> {
+  const changes: Partial<T> = {};
+  for (const key of Object.keys(values) as (keyof T)[]) {
+    if (dirty(key)) changes[key] = values[key];
+  }
+  return changes;
+}
+
+// Keep raw form values until submission, including an empty or incomplete port.
+export function networkEdits({ transport, ...fields }: NetworkDraft, dirty: Dirty) {
+  return {
+    ...edited(fields, dirty),
+    transport: edited(transport, (key) => dirty(`transport.${key}`)),
+  };
+}
+
+export function restoreNetworkEdits(saved: NetworkDraft, edits: ReturnType<typeof networkEdits>): NetworkDraft {
+  return { ...saved, ...edits, transport: { ...saved.transport, ...edits.transport } };
+}
+
 export function networkPatch(values: NetworkDraft, dirty: Dirty): components['schemas']['UpdateSettings'] {
-  const { ip, port, candidate, mapping, directPort, transport, probeMode, probes } = values;
+  const changes = networkEdits(values, dirty);
+  const { ip, port, probeMode, probes } = values;
   const tcp: components['schemas']['UpdateTcp'] = {};
-  if (dirty('mapping')) tcp.disable_port_mapping = !mapping;
-  if (dirty('ip') || dirty('port')) {
+  if (changes.mapping !== undefined) tcp.disable_port_mapping = !changes.mapping;
+  if (changes.ip !== undefined || changes.port !== undefined) {
     const host = ip.trim().replace(/^\[|\]$/g, '');
     tcp.bind = host ? `${host.includes(':') ? `[${host}]` : host}:${port || 0}` : null;
   }
-  if (dirty('candidate') && ip.trim()) tcp.candidate = candidate.trim() || null;
+  if (changes.candidate !== undefined && ip.trim()) tcp.candidate = changes.candidate.trim() || null;
   return {
-    egress: dirty('egress') ? values.egress : undefined,
-    lan_discovery: dirty('lan') ? values.lan : undefined,
-    direct_port: dirty('directPort') ? Number(directPort) : undefined,
-    infrastructure_mode: dirty('infrastructure') ? values.infrastructure : undefined,
-    relay_urls: dirty('relays') ? lines(values.relays) : undefined,
-    discovery_urls: dirty('discovery') ? lines(values.discovery) : undefined,
-    proxy_url: dirty('proxy') ? values.proxy.trim() : undefined,
-    address_probes: dirty('probeMode') || dirty('probes')
+    egress: changes.egress,
+    lan_discovery: changes.lan,
+    direct_port: changes.directPort !== undefined ? Number(changes.directPort) : undefined,
+    infrastructure_mode: changes.infrastructure,
+    relay_urls: changes.relays !== undefined ? lines(changes.relays) : undefined,
+    discovery_urls: changes.discovery !== undefined ? lines(changes.discovery) : undefined,
+    proxy_url: changes.proxy?.trim(),
+    address_probes: changes.probeMode !== undefined || changes.probes !== undefined
       ? probeMode === 'custom' ? { mode: probeMode, urls: lines(probes) } : { mode: probeMode }
       : undefined,
     tcp: Object.keys(tcp).length ? tcp : undefined,
-    transport: dirty('transport') ? Object.fromEntries(Object.entries(transport)
-      .filter(([key]) => dirty(`transport.${key as keyof typeof transport}`))) : undefined,
+    transport: Object.keys(changes.transport).length ? changes.transport : undefined,
   };
 }

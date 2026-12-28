@@ -46,14 +46,8 @@ pub fn load_or_create(
                     ));
                 }
                 let bytes: [u8; 32] = rand::random();
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options
+                let mut file = crate::store::private_write_options()
+                    .create_new(true)
                     .open(path)
                     .map_err(|_| fail("Could not create the identity file securely"))?;
                 file.write_all(&bytes)

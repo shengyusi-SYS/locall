@@ -16,9 +16,6 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
-import kotlinx.coroutines.launch
-import uniffi.locall_mobile.HostException
-import uniffi.locall_mobile.HostInfo
 
 @CapacitorPlugin(
     name = "NodeHost",
@@ -26,86 +23,28 @@ import uniffi.locall_mobile.HostInfo
 )
 class NodeHostPlugin : Plugin() {
     @PluginMethod
-    fun initialize(call: PluginCall) = resumeService(call)
-
-    @PluginMethod
-    fun resume(call: PluginCall) = launchResume(call)
-
-    @PluginMethod
-    fun status(call: PluginCall) = execute(call) { NodeHostRuntime.status() }
-
-    @PluginMethod
-    fun getHosting(call: PluginCall) = hosting(call)
-
-    @PluginMethod
-    fun setHosting(call: PluginCall) = hosting(call, call.getBoolean("enabled") ?: false)
-
-    private fun hosting(call: PluginCall, enabled: Boolean? = null) {
-        NodeHostRuntime.scope.launch {
-            try {
-                val saved = if (enabled == null) NodeHostRuntime.startOnBoot(context)
-                    else NodeHostRuntime.setStartOnBoot(context, enabled)
-                call.resolve(JSObject().put("supported", true).put("enabled", saved))
-            } catch (error: Exception) {
-                call.reject("Could not save startup settings", "HOST_UNAVAILABLE", error)
-            }
-        }
-    }
-
-    private fun resumeService(call: PluginCall) {
+    fun initialize(call: PluginCall) {
         if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
             requestPermissionForAlias("notifications", call, "resumePermissionResult")
         } else {
-            launchResume(call)
+            resume(call)
         }
     }
 
     @PermissionCallback
-    private fun resumePermissionResult(call: PluginCall) = launchResume(call)
+    private fun resumePermissionResult(call: PluginCall) = resume(call)
 
-    private fun launchResume(call: PluginCall) {
+    @PluginMethod
+    fun resume(call: PluginCall) {
         try {
-            ContextCompat.startForegroundService(context, serviceIntent(NodeHostService.ACTION_RESUME, call))
+            ContextCompat.startForegroundService(context, serviceIntent(call))
         } catch (error: Exception) {
             call.reject("Could not resume forwarding. Return to the app and try again", "HOST_UNAVAILABLE", error)
         }
     }
 
-    @PluginMethod
-    fun start(call: PluginCall) {
-        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
-            requestPermissionForAlias("notifications", call, "notificationPermissionResult")
-        } else {
-            startService(call)
-        }
-    }
-
-    @PermissionCallback
-    private fun notificationPermissionResult(call: PluginCall) {
-        // Android permits a foreground service after notification denial; its task-manager
-        // stop control remains available. The service still always supplies a notification.
-        startService(call)
-    }
-
-    private fun startService(call: PluginCall) {
-        try {
-            ContextCompat.startForegroundService(context, serviceIntent(NodeHostService.ACTION_START, call))
-        } catch (error: Exception) {
-            call.reject("Could not start forwarding. Return to the app and try again", "HOST_UNAVAILABLE", error)
-        }
-    }
-
-    @PluginMethod
-    fun stop(call: PluginCall) {
-        try {
-            context.startService(serviceIntent(NodeHostService.ACTION_STOP, call))
-        } catch (error: Exception) {
-            call.reject("Could not stop forwarding", "HOST_UNAVAILABLE", error)
-        }
-    }
-
-    private fun serviceIntent(action: String, call: PluginCall): Intent =
-        Intent(context, NodeHostService::class.java).setAction(action).putExtra(
+    private fun serviceIntent(call: PluginCall): Intent =
+        Intent(context, NodeHostService::class.java).setAction(NodeHostService.ACTION_RESUME).putExtra(
             NodeHostService.EXTRA_RESULT,
             object : ResultReceiver(Handler(Looper.getMainLooper())) {
                 override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
@@ -118,16 +57,4 @@ class NodeHostPlugin : Plugin() {
                 }
             }
         )
-
-    private fun execute(call: PluginCall, operation: suspend () -> HostInfo) {
-        NodeHostRuntime.scope.launch {
-            try {
-                call.resolve(NodeHostRuntime.json(operation()))
-            } catch (error: HostException.Failure) {
-                call.reject(error.reason, error.code, error)
-            } catch (error: Exception) {
-                call.reject("Local forwarding unavailable. Reopen the app", "HOST_UNAVAILABLE", error)
-            }
-        }
-    }
 }

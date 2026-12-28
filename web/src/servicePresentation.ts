@@ -39,6 +39,10 @@ export function connectionPathLabel(path: components['schemas']['ConnectionPath'
   return active > 1 ? t('link.activePorts', { path: label, active }) : label;
 }
 
+export function pathDecisionLabel(reason?: components['schemas']['PathDecisionReason'] | null) {
+  return reason && reason !== 'direct' && reason !== 'relay' ? t(`monitor.${reason}`) : '';
+}
+
 export function interfaceLabel(exit?: Pick<LocalEgress, 'kind' | 'name'> | null, detailed = false) {
   if (!exit) return '';
   const kind = exit.kind !== 'unknown' ? t(`network.kind_${exit.kind}`) : '';
@@ -102,6 +106,10 @@ export function formatLatency(ms: number) {
   return `${ms < 0.1 ? '<0.1' : formats.metric(ms)} ms`;
 }
 
+export function formatElapsed(ms: number) {
+  return ms < 1000 ? formatLatency(ms) : formats.metric(ms / 1000) + ' s';
+}
+
 export function formatBandwidth(bitsPerSecond: number) {
   return formatMetric(bitsPerSecond, ['bps', 'kbps', 'Mbps', 'Gbps', 'Tbps']);
 }
@@ -113,6 +121,8 @@ export function formatEndpoint(address: string | number, protocol: Protocol = 't
 const accessStates: Record<Entry['access'], EntryPresentation<ParseKeys>> = {
   ready: { usable: true },
   stopped: { usable: false },
+  service_disabled: { usable: false },
+  provider_disabled: { usable: false },
   paused: { usable: false, issue: 'entry.paused', action: 'resume' },
   port_in_use: { usable: false, issue: 'entry.taken', action: 'port' },
   group_conflict: { usable: false, issue: 'entry.groupTaken', action: 'retry' },
@@ -135,6 +145,11 @@ const accessStates: Record<Entry['access'], EntryPresentation<ParseKeys>> = {
 export function entryPresentation(entry: Pick<Entry, 'access'>, node?: Pick<NodeView, 'runtime'>): EntryPresentation {
   const state = node?.runtime === 'running' ? accessStates[entry.access] : accessStates.stopped;
   return state.issue ? { ...state, issue: t(state.issue) } : state;
+}
+
+export function disabledLabel(enabled?: boolean, providerEnabled?: boolean) {
+  if (enabled === false) return t('service.disabled');
+  return providerEnabled === false ? t('entry.providerDisabled') : '';
 }
 
 // Only explicit names add client-specific help. A port alone doesn't tell
