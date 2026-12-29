@@ -237,7 +237,7 @@ impl Node {
                             "The previous port is available again. Refresh and try again",
                         ));
                     }
-                    retarget(endpoint, target)?;
+                    endpoint.retarget(target)?;
                 }
                 let endpoints = reconcile(service.endpoints, observed)?;
                 let mut tx = state.pool.begin().await?;
@@ -276,17 +276,6 @@ fn targets_for(programs: &[Program], selector: &ProgramSelector) -> BTreeSet<Str
         .collect()
 }
 
-fn retarget(endpoint: &mut ServiceEndpoint, target: String) -> Result<()> {
-    if let Some(web_url) = &mut endpoint.web_url {
-        let mut url = url::Url::parse(web_url).map_err(|_| CoreError::internal())?;
-        url.set_port(Some(loopback_address(&target)?.port()))
-            .map_err(|_| CoreError::internal())?;
-        *web_url = url.to_string();
-    }
-    endpoint.target = target;
-    Ok(())
-}
-
 pub(super) fn reconcile(
     mut endpoints: Vec<ServiceEndpoint>,
     mut observed: BTreeSet<String>,
@@ -305,10 +294,7 @@ pub(super) fn reconcile(
     if let [index] = missing.as_slice()
         && observed.len() == 1
     {
-        retarget(
-            &mut endpoints[*index],
-            observed.pop_first().expect("one observed address"),
-        )?;
+        endpoints[*index].retarget(observed.pop_first().expect("one observed address"))?;
         endpoints[*index].state = EndpointState::Ready;
     } else if !missing.is_empty() && !observed.is_empty() {
         for index in missing {

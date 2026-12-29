@@ -1,10 +1,7 @@
 use axum::{
     Json, Router,
-    extract::{
-        ConnectInfo, Extension, FromRequest, Path, Query, Request, State, rejection::JsonRejection,
-    },
+    extract::{Extension, FromRequest, Path, Query, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
-    middleware,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -22,18 +19,17 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::{
     AppState, EntryView, EntryViews, adapters,
-    auth::{Administrator, AuthSession, Credentials, validate_new_password},
+    auth::Credentials,
     diagnostics::Diagnostics,
     hosting::{HostingState, SettingsView},
     http_error::ApiError,
-    matches_setup_token, measurements, program_icons, share_links,
+    measurements, program_icons, sessions, share_links,
 };
 
 pub(crate) fn routes() -> Router<AppState> {
-    let protected = Router::new()
+    Router::new()
         .merge(adapters::routes())
         .merge(share_links::routes())
-        .route("/password", put(change_password))
         .route("/node", get(node))
         .route("/runtime/start", post(start))
         .route("/runtime/restart", post(restart))
@@ -116,13 +112,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/diagnostics", get(diagnostics))
         .route("/diagnostics/export", get(export_diagnostics))
         .route("/openapi.json", get(openapi_document))
-        .route_layer(middleware::from_fn(crate::require_admin));
-    Router::new()
-        .merge(protected)
-        .route("/setup", get(setup_status).post(setup))
-        .route("/session", get(session_status).post(login).delete(logout))
-        .route("/session/local", post(local_login))
-        .fallback(|| async { ApiError::new("NOT_FOUND", "Management endpoint not found") })
 }
 
 pub(crate) struct ApiJson<T>(pub(crate) T);
@@ -173,54 +162,6 @@ where
 }
 
 #[derive(Serialize, ToSchema)]
-pub struct SetupStatus {
-    pub initialized: bool,
-}
-#[derive(Serialize, ToSchema)]
-pub struct SessionStatus {
-    pub authenticated: bool,
-    pub local: bool,
-}
-
-impl SessionStatus {
-    const LOCAL: &str = "local_management";
-
-    async fn login(
-        mut auth: AuthSession,
-        user: &Administrator,
-        local: bool,
-    ) -> Result<Json<Self>, ApiError> {
-        auth.login(user).await.map_err(|error| {
-            tracing::error!(error = %error, "session login failed");
-            ApiError::internal()
-        })?;
-        auth.session
-            .insert(Self::LOCAL, local)
-            .await
-            .map_err(|_| ApiError::internal())?;
-        Ok(Json(Self {
-            authenticated: true,
-            local,
-        }))
-    }
-
-    async fn current(auth: &AuthSession) -> Result<Self, ApiError> {
-        let authenticated = auth.user.is_some();
-        let local = authenticated
-            && auth
-                .session
-                .get::<bool>(Self::LOCAL)
-                .await
-                .map_err(|_| ApiError::internal())?
-                .unwrap_or(false);
-        Ok(Self {
-            authenticated,
-            local,
-        })
-    }
-}
-
-#[derive(Serialize, ToSchema)]
 pub struct AvailablePort {
     pub port: u16,
 }
@@ -245,18 +186,6 @@ async fn available_entry_port(
     .map_err(|_| ApiError::new("HOST_UNAVAILABLE", "No local port available"))?
     .port();
     Ok(Json(AvailablePort { port }))
-}
-#[derive(Deserialize, ToSchema)]
-pub struct SetupRequest {
-    pub setup_token: String,
-    pub node_name: String,
-    pub password: String,
-}
-#[derive(Deserialize, ToSchema)]
-pub struct PasswordRequest {
-    #[serde(default)]
-    pub current_password: String,
-    pub new_password: String,
 }
 #[derive(Deserialize, ToSchema)]
 pub struct PairingRequest {
@@ -297,157 +226,8 @@ impl UsedServiceView {
 }
 
 #[derive(Deserialize, ToSchema)]
-pub struct LocalSessionRequest {
-    pub token: String,
-}
-
-#[derive(Deserialize, ToSchema)]
 pub struct HostingRequest {
     pub enabled: bool,
-}
-
-#[utoipa::path(post, path = "/api/v1/session/local", request_body = LocalSessionRequest, responses((status = 200, body = SessionStatus), (status = 403, body = CoreError)))]
-async fn local_login(
-    State(state): State<AppState>,
-    auth: AuthSession,
-    connection: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
-    ApiJson(input): ApiJson<LocalSessionRequest>,
-) -> Result<Json<SessionStatus>, ApiError> {
-    let loopback = connection.map_or(
-        state.config.listen.ip().is_loopback(),
-        |Extension(ConnectInfo(peer))| peer.ip().is_loopback(),
-    );
-    if !loopback || !matches_setup_token(state.local_token.as_ref(), &input.token) {
-        return Err(ApiError::new(
-            "MANAGEMENT_FORBIDDEN",
-            "Open the dashboard from Locall on this device",
-        ));
-    }
-    let mut setup = state.setup_token.lock().await;
-    let administrator = match state.auth.administrator().await? {
-        Some(administrator) => administrator,
-        None => state.auth.initialize(crate::random_setup_token()).await?,
-    };
-    *setup = None;
-    SessionStatus::login(auth, &administrator, true).await
-}
-
-#[utoipa::path(get, path = "/api/v1/setup", responses((status = 200, body = SetupStatus)))]
-async fn setup_status(State(state): State<AppState>) -> Result<Json<SetupStatus>, ApiError> {
-    Ok(Json(SetupStatus {
-        initialized: state.auth.administrator().await?.is_some(),
-    }))
-}
-
-#[utoipa::path(post, path = "/api/v1/setup", request_body = SetupRequest, responses((status = 200, body = SessionStatus), (status = 403, body = CoreError)))]
-async fn setup(
-    State(state): State<AppState>,
-    auth: AuthSession,
-    ApiJson(input): ApiJson<SetupRequest>,
-) -> Result<Json<SessionStatus>, ApiError> {
-    state.auth.check_attempt()?;
-    let mut token = state.setup_token.lock().await;
-    let expected = token
-        .as_deref()
-        .ok_or_else(|| ApiError::new("MANAGEMENT_FORBIDDEN", "Admin account already set up"))?;
-    if !matches_setup_token(expected, &input.setup_token) {
-        return Err(ApiError::new(
-            "MANAGEMENT_FORBIDDEN",
-            "Invalid setup token. Check the terminal running Locall",
-        ));
-    }
-    // Validate before the first state change; the core validates the node name itself.
-    validate_new_password(&input.password)?;
-    state
-        .node
-        .update_settings(UpdateSettings {
-            node_name: Some(input.node_name),
-            ..Default::default()
-        })
-        .await?;
-    let administrator = state.auth.initialize(input.password).await?;
-    *token = None;
-    SessionStatus::login(auth, &administrator, false).await
-}
-
-#[utoipa::path(get, path = "/api/v1/session", responses((status = 200, body = SessionStatus)))]
-async fn session_status(auth: AuthSession) -> Result<Json<SessionStatus>, ApiError> {
-    Ok(Json(SessionStatus::current(&auth).await?))
-}
-
-#[utoipa::path(post, path = "/api/v1/session", request_body = Credentials, responses((status = 200, body = SessionStatus), (status = 401, body = CoreError), (status = 429, body = CoreError)))]
-async fn login(
-    State(state): State<AppState>,
-    auth: AuthSession,
-    ApiJson(input): ApiJson<Credentials>,
-) -> Result<Json<SessionStatus>, ApiError> {
-    state.auth.check_attempt()?;
-    let user = auth
-        .authenticate(input)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "login backend failed");
-            ApiError::internal()
-        })?
-        .ok_or_else(|| {
-            ApiError::new(
-                "AUTH_REQUIRED",
-                "Incorrect password or no admin password set on this device",
-            )
-        })?;
-    SessionStatus::login(auth, &user, false).await
-}
-
-#[utoipa::path(delete, path = "/api/v1/session", responses((status = 204)))]
-async fn logout(mut auth: AuthSession) -> Result<StatusCode, ApiError> {
-    auth.logout().await.map_err(|error| {
-        tracing::error!(error = %error, "session logout failed");
-        ApiError::internal()
-    })?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[utoipa::path(put, path = "/api/v1/password", request_body = PasswordRequest, responses(
-    (status = 200, body = SessionStatus),
-    (status = 400, body = CoreError),
-    (status = 401, body = CoreError),
-    (status = 429, body = CoreError),
-))]
-async fn change_password(
-    State(state): State<AppState>,
-    mut auth: AuthSession,
-    ApiJson(input): ApiJson<PasswordRequest>,
-) -> Result<Json<SessionStatus>, ApiError> {
-    state.auth.check_attempt()?;
-    let local = SessionStatus::current(&auth).await?.local;
-    if !local
-        && auth
-            .authenticate(Credentials {
-                password: input.current_password,
-            })
-            .await
-            .map_err(|_| ApiError::internal())?
-            .is_none()
-    {
-        return Err(ApiError::new(
-            "INVALID_ARGUMENT",
-            "Incorrect current password",
-        ));
-    }
-    state.auth.replace_password(input.new_password).await?;
-    if local {
-        let administrator = state
-            .auth
-            .administrator()
-            .await?
-            .ok_or_else(ApiError::internal)?;
-        return SessionStatus::login(auth, &administrator, true).await;
-    }
-    auth.logout().await.map_err(|_| ApiError::internal())?;
-    Ok(Json(SessionStatus {
-        authenticated: false,
-        local: false,
-    }))
 }
 
 #[utoipa::path(get, path = "/api/v1/node", responses((status = 200, body = NodeView)))]
@@ -483,9 +263,9 @@ async fn set_forwarding(state: AppState, enabled: bool) -> Result<Json<NodeView>
 #[utoipa::path(post, path = "/api/v1/host/stop", responses((status = 204), (status = 403, body = CoreError), (status = 503, body = CoreError)))]
 async fn stop_host(
     State(state): State<AppState>,
-    auth: AuthSession,
+    Extension(session): Extension<sessions::SessionStatus>,
 ) -> Result<StatusCode, ApiError> {
-    if !SessionStatus::current(&auth).await?.local {
+    if !session.local {
         return Err(ApiError::new(
             "MANAGEMENT_FORBIDDEN",
             "Stop Locall on this device",
@@ -993,16 +773,17 @@ async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
 #[openapi(
     info(
         title = "locall management API",
-        description = "Single-node management. Authenticated routes use a persistent HttpOnly session cookie. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds."
+        description = "Single-node management. Sign-in sets an HttpOnly cookie and returns X-Locall-Session. Send both on authenticated requests. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds."
     ),
     paths(
-        setup_status,
-        setup,
-        session_status,
-        local_login,
-        login,
-        logout,
-        change_password,
+        sessions::setup_status,
+        sessions::setup,
+        sessions::session_status,
+        sessions::local_login,
+        sessions::launch,
+        sessions::login,
+        sessions::logout,
+        sessions::change_password,
         node,
         start,
         restart,
@@ -1081,14 +862,15 @@ async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
     ),
     components(schemas(
         CoreError,
-        SetupStatus,
-        SetupRequest,
-        SessionStatus,
+        sessions::SetupStatus,
+        sessions::SetupRequest,
+        sessions::SessionStatus,
         Credentials,
-        PasswordRequest,
+        sessions::PasswordRequest,
         PairingRequest,
         InvitationRequest,
-        LocalSessionRequest,
+        sessions::LocalSessionRequest,
+        sessions::LaunchTicket,
         HostingRequest,
         HostingState,
         NodeView,

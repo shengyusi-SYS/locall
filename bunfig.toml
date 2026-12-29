@@ -1,0 +1,3 @@
+[run]
+# CLI arguments can contain an invitation.
+silent = true

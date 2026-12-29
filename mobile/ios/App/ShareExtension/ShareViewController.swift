@@ -91,8 +91,9 @@ final class ShareViewController: UIViewController {
     private func append(_ text: String, to texts: inout [String]) {
         // Safari can supply the page title, formatted text and a URL for one share.
         let value = text.removingPercentEncoding ?? text
-        guard let range = value.range(of: #"locall://invite/[\w-]+/[\w-]+"#, options: .regularExpression) else { return }
+        guard let range = value.range(of: #"locall://invite/(?:v2|share)/[a-zA-Z0-9_-]+"#, options: .regularExpression) else { return }
         let invitation = String(value[range])
+        guard let payload = invitation.split(separator: "/").last, payload.utf8.count <= 16 * 1024 else { return }
         if !texts.contains(invitation) { texts.append(invitation) }
     }
 

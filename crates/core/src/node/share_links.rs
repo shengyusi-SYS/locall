@@ -183,8 +183,11 @@ impl Node {
             Box::pin(async move {
                 let access = state.share_access(&peer, &id, &token).await?;
                 let service = super::services::read_service(&state.pool, &access.service).await?;
-                let service = state.published_service(service, access.expires_at).await?;
-                Ok((service, access.authorized))
+                let published = state.published_service(service, access.expires_at).await?;
+                Ok((
+                    published.for_share_preview(access.authorized),
+                    access.authorized,
+                ))
             })
         })
         .await

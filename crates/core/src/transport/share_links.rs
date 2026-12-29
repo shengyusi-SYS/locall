@@ -58,7 +58,7 @@ impl Node {
         service.peer_id = connection.remote_id().to_string();
         Ok(ShareOffer {
             provider_name: valid_device_name(reply.node_name)?,
-            service: *service,
+            service: service.for_share_preview(already_authorized),
             already_authorized,
         })
     }

@@ -9,6 +9,7 @@
   <a href="https://locall.eztools.fun/">官网</a> ·
   <a href="#安装">下载</a> ·
   <a href="docs/guide.zh-CN.md">使用指南</a> ·
+  <a href="SECURITY.zh-CN.md">安全与隐私</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -17,7 +18,7 @@
 ![笔记本共享 8080 端口上的网页，手机通过 Locall 在 http://127.0.0.1:8080 打开](docs/images/locall-zh-CN.png)
 
 - **只分享选中的服务。** 可以发送链接，也可以直接共享给已配对设备。访问时长和领取台数由你决定，随时能单独撤回某台设备的权限。
-- **跨网络自动连接。** Locall 优先尝试直连，直连不通时可走中继。两台设备之间的流量始终端到端加密。无需注册账号或自建服务器。
+- **跨网络自动连接。** 无论直连还是经中继，Locall 都会加密两个节点之间的转发流量。无需注册账号或自建服务器。
 
 ## 安装
 
@@ -54,13 +55,14 @@ locall service add http://localhost:8080 --name Preview
 locall service share Preview --link --qr
 ```
 
-用手机扫码，或在另一台电脑上运行 `locall share accept LINK`。更多选项见[命令行指南](docs/cli.zh-CN.md)。
+用手机扫码，或在另一台电脑上运行 `locall pair`，选择 **粘贴配对邀请或服务分享链接**。更多选项见[命令行指南](docs/cli.zh-CN.md)。
 
 </details>
 
 ## 更多用法
 
 - [配对常用设备](docs/guide.zh-CN.md#配对常用设备)，以后直接选设备共享，不用每次都发链接。
+- [了解谁能访问](SECURITY.zh-CN.md#谁能访问)，[自己验证收回权限的效果](SECURITY.zh-CN.md#自己验证)。
 - [按程序共享或使用模板](docs/guide.zh-CN.md#选哪种共享方式)，跟随程序的端口变化，或用 Moonlight 连接 Sunshine 串流。
 - [排查速度问题](docs/guide.zh-CN.md#需要时再调链路)，查看延迟和丢包，测试带宽，尝试其他路径。
 - [在 Cloudflare 自建发现和中继](cloudflare/README.zh-CN.md)，可配合公共服务使用，也可以只用自己的部署。

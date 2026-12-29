@@ -425,7 +425,6 @@ impl TransportRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UpdateSettings;
 
     fn settings(mode: &str) -> Settings {
         Settings {
@@ -522,34 +521,25 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn switching_to_hybrid_cannot_publish_saved_relay_credentials() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = crate::Node::open(crate::NodeConfig::new(dir.path()))
-            .await
-            .unwrap();
-        let private = node
-            .update_settings(UpdateSettings {
-                infrastructure_mode: Some("private".into()),
-                relay_urls: Some(vec!["https://relay.example/?token=private".into()]),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(
-            node.update_settings(UpdateSettings {
-                infrastructure_mode: Some("hybrid".into()),
-                ..Default::default()
-            })
-            .await
-            .is_err()
-        );
-        assert_eq!(node.settings().await.unwrap(), private);
-        let unsafe_settings = Settings {
-            infrastructure_mode: "hybrid".into(),
-            ..private
-        };
-        assert!(Infrastructure::new(&unsafe_settings).is_err());
+    #[test]
+    fn custom_relays_must_be_safe_to_publish() {
+        for mode in ["private", "hybrid"] {
+            for value in [
+                "https://user@relay.example/path",
+                "wss://:password@relay.example/",
+                "https://relay.example/path?token=private",
+                "https://relay.example/#private",
+            ] {
+                let mut saved = settings(mode);
+                saved.relay_urls.push(value.into());
+                let error = Infrastructure::new(&saved).err().unwrap();
+                assert_eq!(error.code, "INVALID_ARGUMENT");
+                assert_eq!(
+                    error.message,
+                    "Remove credentials, queries and fragments from relay URL: #2"
+                );
+            }
+        }
     }
 
     #[test]

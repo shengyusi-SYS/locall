@@ -7,8 +7,7 @@ Run `locall start` on your desktop to manage services from a terminal. Run `loca
 | Everyday task | Command |
 | --- | --- |
 | Choose what to share and with whom, or save it for later | `locall service add` |
-| Connect through a share link | `locall share accept LINK` |
-| Pair a device or resume verification | `locall pair` |
+| Paste a share link, pair a device or resume verification | `locall pair` |
 | Use a service you have access to | `locall entry use` |
 | Find a local URL, address or Moonlight host | `locall entry list` |
 | Check or switch paths for an active service | `locall links --choose` |
@@ -22,11 +21,7 @@ locall service add http://localhost:8080 --name Docs
 locall service share Docs --link --qr
 ```
 
-On **Laptop**, replace `LINK` with the link you received. Add `--preview` to see the service without claiming it. Use `-` in place of the link to read from standard input.
-
-```sh
-locall share accept LINK
-```
+On **Laptop**, run `locall pair` and choose **Paste an invitation or service link** to keep the link out of shell history. Scripts can pipe the link into `locall share accept -`. Add `--preview` to [preview the service](../SECURITY.md#who-gets-access). This contacts the provider without using a slot.
 
 Open the local URL shown in the terminal. If the port is busy, accept the suggestion or run the printed `locall entry use` command. Change `--port ENDPOINT=PORT` to choose another local port. Workstation keeps using 8080. Opening the link again reuses your local address.
 
@@ -94,6 +89,8 @@ Changing a fixed port requires sharing again. Review the preview and repeat with
 For a ready entry named SSH, `--details` includes a command with the actual local port. For SMB on a custom port, check that your client lets you enter a port.
 
 For an application template, pause, resume and remove apply to the entire group. To add a Moonlight host, enter just the host for the default port. For a custom port, copy the full address shown.
+
+If an entry needs a client script, add `--review-script` to `locall entry use`. Read the source, then repeat the command with `--approve-script` and the `approval` value from that review.
 
 ## Check quality and choose a link
 
@@ -216,7 +213,7 @@ locall settings set --infrastructure hybrid \
 locall forwarding restart
 ```
 
-Repeat `--relay` or `--discovery` to replace a list. Omitted settings are retained. For a private relay with no public discovery or probes, save the following as `network.json` and run `locall settings set --file network.json`, then `locall forwarding restart`. Allow all participating devices on the relay.
+Repeat `--relay` or `--discovery` to replace a list. Omitted settings are retained. Other devices may receive the full relay URL. Omit credentials, query strings and fragments. This example uses a private relay and disables remote discovery, QAD and STUN. [DNS and other network checks](../SECURITY.md#what-travels-over-the-network) may still run. Save it as `network.json`, run `locall settings set --file network.json`, then `locall forwarding restart`. Allow all participating devices on the relay.
 
 ```json
 {

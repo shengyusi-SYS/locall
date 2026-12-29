@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-在一个 Cloudflare Worker 上部署 WebSocket 中继和签名 Pkarr 发现服务。多台设备共用一次部署。**混合增强**保留公共 iroh 服务并增加自建路径，**完全私有**只使用你配置的服务。
+在一个 Cloudflare Worker 上部署 WebSocket 中继和签名 Pkarr 发现服务。多台设备共用一次部署。**混合增强**保留公共 iroh 服务并增加自建路径。**完全私有**将中继和远程发现限定到指定站点，DNS 解析和连通性检查仍可能产生其他请求。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/shengyusi-SYS/locall-relay)
 

@@ -7,13 +7,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, FromArgMatches, Parser, Subcommand};
-use locall_core::{Node, NodeConfig, UpdateSettings, store};
+use host::HostLock;
+use host_config::FileConfig;
+use locall_core::{Node, NodeConfig, store};
 use locall_manage::{
-    ManageConfig, Management,
+    Management,
     auth::{self, Backend},
-    management_pool,
 };
-use serde::Deserialize;
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +25,8 @@ mod control;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod desktop;
 mod entries;
+mod host;
+mod host_config;
 mod launcher;
 #[cfg(windows)]
 mod windows_service;
@@ -148,19 +150,6 @@ struct PasswordArgs {
     name: Option<String>,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-struct FileConfig {
-    data_dir: Option<PathBuf>,
-    name: String,
-    #[serde(flatten)]
-    management: ManageConfig,
-    #[serde(skip)]
-    management_listen_set: bool,
-    #[serde(skip)]
-    management_web_dir_set: bool,
-}
-
 fn main() -> ExitCode {
     language::init();
     let mut matches = language::command()
@@ -224,32 +213,16 @@ fn run_cli(runtime: &Runtime, cli: Cli) -> Result<()> {
 async fn execute(
     cli: Cli,
     desktop_exit: CancellationToken,
-    started: impl FnOnce(&Node, &str, &CancellationToken) -> Result<()>,
+    started: impl FnOnce(&Node, &Path, &CancellationToken) -> Result<()>,
 ) -> Result<()> {
     let config = match &cli.config {
-        Some(path) => {
-            let value: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(path)
-                    .with_context(|| tr!("runtime.readConfig", path = path.display()))?,
-            )
-            .context(tr!("runtime.json"))?;
-            let listen_set = value.get("listen").is_some();
-            let web_dir_set = value.get("web_dir").is_some();
-            let mut config: FileConfig =
-                serde_json::from_value(value).context(tr!("runtime.fields"))?;
-            config.management_listen_set = listen_set;
-            config.management_web_dir_set = web_dir_set;
-            config
-        }
+        Some(path) => FileConfig::read(path, cli.data_dir.as_deref())?,
         None => FileConfig::default(),
     };
     let data_dir = cli
         .data_dir
         .or(config.data_dir.clone())
         .unwrap_or_else(default_data_dir);
-    let web_dir = config
-        .management_web_dir_set
-        .then_some(config.management.web_dir.as_path());
     let logging = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "locall=info".into()),
@@ -286,11 +259,11 @@ async fn execute(
         }
         Command::Init(args) => {
             let password = read_password(args.password_stdin)?;
-            let _lock = launcher::lock_data_dir(&data_dir)?;
+            let _lock = host::lock_data_dir(&data_dir)?;
             let mut node_config = NodeConfig::new(&data_dir);
             node_config.name = args.name.unwrap_or(config.name);
             let node = Node::open(node_config).await?;
-            let pool = management_pool(&node.database_path()).await?;
+            let pool = store::connect(&node.database_path()).await?;
             Backend::new(pool).initialize(password).await?;
             println!("{}", tr!("start.initialized", path = data_dir.display()));
             println!("{}", tr!("start.run", path = data_dir.display()));
@@ -299,29 +272,27 @@ async fn execute(
             if args.name.is_some() {
                 bail!(tr!("runtime.nameOnly"));
             }
-            let password = read_password(args.password_stdin)?;
             let database = store::database_path(&data_dir);
             if !database.is_file() {
                 bail!(tr!("runtime.noData", path = database.display()));
             }
-            // Local file access is the recovery authority. No network recovery endpoint is exposed.
-            let pool = management_pool(&database).await?;
+            let _lock = host::lock_data_dir(&data_dir)?;
+            let password = read_password(args.password_stdin)?;
+            let pool = store::connect(&database).await?;
             Backend::new(pool).replace_password(password).await?;
             println!("{}", tr!("auth.reset"));
         }
-        Command::Open { uri } => {
-            launcher::open(&data_dir, cli.config.as_deref(), web_dir, uri.as_deref()).await?
-        }
+        Command::Open { uri } => launcher::open(&data_dir, config, uri.as_deref()).await?,
         command @ (Command::Start | Command::Restart) => {
             let restart = matches!(command, Command::Restart);
             if cli.control.url.is_some() {
                 let action = if restart { "restart" } else { "start" };
                 bail!(tr!("start.local", action = action));
             }
-            if restart && launcher::running(&data_dir)? {
+            if restart && host::running(&data_dir)? {
                 launcher::stop(&data_dir, &cli.control).await?;
             }
-            let url = launcher::start(&data_dir, cli.config.as_deref(), web_dir).await?;
+            let url = launcher::start(&data_dir, config).await?;
             let address = url.origin().ascii_serialization();
             cli::show(
                 serde_json::json!({ "running": true, "management_url": address }),
@@ -358,7 +329,7 @@ async fn execute(
         }
         #[cfg(windows)]
         Command::WindowsService { command } => {
-            windows_service::execute(command, data_dir, config, cli.config).await?;
+            windows_service::execute(command, data_dir, config).await?;
         }
     }
     Ok(())
@@ -369,92 +340,21 @@ async fn run(
     config: FileConfig,
     args: RunArgs,
     stop: impl std::future::Future<Output = io::Result<()>>,
-    started: impl FnOnce(&Node, &str, &CancellationToken) -> Result<()>,
+    started: impl FnOnce(&Node, &Path, &CancellationToken) -> Result<()>,
 ) -> Result<()> {
-    let _lock = if args.open {
-        let Some(lock) = launcher::try_lock_data_dir(&data_dir)? else {
-            launcher::open(&data_dir, None, None, None).await?;
+    let owner = if args.open {
+        let Some(lock) = HostLock::try_acquire(&data_dir)? else {
+            launcher::open(&data_dir, FileConfig::default(), None).await?;
             return Ok(());
         };
         lock
     } else {
-        launcher::lock_data_dir(&data_dir)?
+        HostLock::acquire(&data_dir)?
     };
-    let _ = std::fs::remove_file(data_dir.join("management.url"));
     let mut node_config = NodeConfig::new(&data_dir);
-    node_config.name = args.name.clone().unwrap_or(config.name);
+    node_config.name = args.name.clone().unwrap_or_else(|| config.name.clone());
     let node = Node::open(node_config).await?;
-    let mut management_config = config.management;
-    // Saved management changes take effect on the next explicit process restart.
-    // An explicit JSON/CLI listener takes precedence over the saved setting.
-    let saved = node.settings().await?;
-    if args.listen.is_none() && !config.management_listen_set {
-        management_config.listen = saved
-            .management_listen
-            .parse()
-            .context(tr!("runtime.listen"))?;
-    }
-    if let Some(listen) = args.listen {
-        management_config.listen = listen;
-    }
-    if args.allow_lan {
-        management_config.allow_lan = true;
-    }
-    if let Some(path) = args.tls_cert {
-        management_config.tls_certificate = Some(path);
-    }
-    if let Some(path) = args.tls_key {
-        management_config.tls_private_key = Some(path);
-    }
-    if let Some(path) = args.web_dir {
-        management_config.web_dir = path;
-    } else if !config.management_web_dir_set {
-        management_config.web_dir = default_web_dir();
-    }
-    management_config.allowed_origins.extend(args.allow_origin);
-    management_config.web_dir =
-        std::fs::canonicalize(&management_config.web_dir).unwrap_or(management_config.web_dir);
-    for path in [
-        &mut management_config.tls_certificate,
-        &mut management_config.tls_private_key,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        *path = std::fs::canonicalize(&*path).context(tr!("runtime.cert"))?;
-    }
-    management_config.validate().map_err(anyhow::Error::msg)?;
-    let listen = management_config.listen.to_string();
-    if saved.management_listen != listen || args.name.is_some() {
-        node.update_settings(UpdateSettings {
-            management_listen: Some(listen),
-            node_name: args.name,
-            ..Default::default()
-        })
-        .await?;
-    }
-    let host_config = data_dir.join("host-config.json");
-    let mut saved_config = serde_json::to_value(&management_config)?;
-    // The listener is already persisted in node settings. Keeping a second copy here
-    // would override later Settings edits when the desktop launcher restarts the node.
-    saved_config
-        .as_object_mut()
-        .expect("management config is an object")
-        .remove("listen");
-    write_private(&host_config, &serde_json::to_vec_pretty(&saved_config)?)?;
-    management_config.desktop_host = Some(launcher::desktop_host(
-        &data_dir,
-        Some(&host_config),
-        &management_config.web_dir,
-    )?);
-    // bun dev serves a per-run redirect to Vite. Keep it out of host-config.json
-    // and the desktop launcher's persistent web directory.
-    #[cfg(debug_assertions)]
-    if management_config.listen.ip().is_loopback()
-        && let Some(path) = std::env::var_os("LOCALL_DEV_WEB_DIR")
-    {
-        management_config.web_dir = PathBuf::from(path);
-    }
+    let management_config = config.prepare(&data_dir, &node, &args).await?;
     let mut display_config = management_config.clone();
     let management = Management::new(node.clone(), management_config).await?;
     let shutdown = CancellationToken::new();
@@ -462,9 +362,8 @@ async fn run(
     let (address, mut server) = management.bind(shutdown.clone()).await?;
     display_config.listen = address;
     let url = display_config.url();
-    let local_url = format!("{url}/#local-token={local_token}");
-    write_private(&data_dir.join("management.url"), local_url.as_bytes())?;
-    started(&node, &local_url, &shutdown)?;
+    owner.publish(&url, &local_token)?;
+    started(&node, &data_dir, &shutdown)?;
     if args.stopped {
         node.set_keep_running(false).await?;
     } else if let Err(error) = node.reconcile_runtime().await {
@@ -484,13 +383,7 @@ async fn run(
     });
     eprintln!("{}", tr!("start.ready"));
     if args.open {
-        let open_url = local_url;
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            if let Err(error) = webbrowser::open(&open_url) {
-                tracing::warn!(%error, "could not open default browser; open the management URL manually");
-            }
-        });
+        launcher::open_running(&tokio::runtime::Handle::current(), data_dir.clone());
     }
     let server_result = tokio::select! {
         result = &mut server => result.context(tr!("runtime.managementTask"))?,
@@ -503,38 +396,9 @@ async fn run(
     shutdown.cancel();
     recovery.await.context(tr!("runtime.restore"))?;
     let stop_result = node.stop_runtime().await;
-    let _ = std::fs::remove_file(data_dir.join("management.url"));
     server_result.context(tr!("runtime.management"))?;
     stop_result.context(tr!("runtime.stop"))?;
     Ok(())
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    store::private_write_options()
-        .create(true)
-        .truncate(true)
-        .open(path)?
-        .write_all(bytes)
-}
-
-fn default_web_dir() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Ok(executable) = std::env::current_exe() {
-        #[cfg(target_os = "macos")]
-        let executable = executable.canonicalize().unwrap_or(executable);
-        if let Some(directory) = executable.parent() {
-            candidates.push(directory.join("dist"));
-            candidates.push(directory.join("web/dist"));
-            #[cfg(target_os = "macos")]
-            candidates.push(directory.join("../Resources/dist"));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    candidates.push(PathBuf::from("/usr/share/locall/web"));
-    candidates
-        .into_iter()
-        .find(|directory| directory.join("index.html").is_file())
-        .unwrap_or_else(|| PathBuf::from("web/dist"))
 }
 
 fn project_dirs() -> Option<directories::ProjectDirs> {

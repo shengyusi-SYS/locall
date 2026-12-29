@@ -4,24 +4,33 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
-use locall_core::{Node, NodeConfig};
-use locall_manage::{ManageConfig, Management, auth::Backend, management_pool};
+use locall_core::{Node, NodeConfig, store};
+use locall_manage::{ManageConfig, Management, auth::Backend};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+#[derive(Clone)]
+struct Session {
+    cookie: String,
+    proof: String,
+}
 
 async fn request(
     app: &Router,
     method: &str,
     path: &str,
-    cookie: Option<&str>,
+    session: Option<&Session>,
     body: Option<Value>,
 ) -> axum::response::Response {
     let mut request = Request::builder()
         .method(method)
         .uri(format!("/api/v1{path}"))
         .header("x-locall-request", "1");
-    if let Some(cookie) = cookie {
-        request = request.header(header::COOKIE, cookie);
+    if let Some(session) = session {
+        request = request.header(header::COOKIE, &session.cookie);
+        if !session.proof.is_empty() {
+            request = request.header(locall_manage::SESSION_HEADER, &session.proof);
+        }
     }
     let body = if let Some(body) = body {
         request = request.header(header::CONTENT_TYPE, "application/json");
@@ -35,8 +44,8 @@ async fn request(
         .unwrap()
 }
 
-fn cookie(response: &axum::response::Response) -> String {
-    response
+fn credentials(response: &axum::response::Response) -> Session {
+    let cookie = response
         .headers()
         .get(header::SET_COOKIE)
         .unwrap()
@@ -45,7 +54,12 @@ fn cookie(response: &axum::response::Response) -> String {
         .split(';')
         .next()
         .unwrap()
-        .to_owned()
+        .to_owned();
+    let proof = response.headers()[locall_manage::SESSION_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    Session { cookie, proof }
 }
 
 async fn json_body(response: axum::response::Response) -> Value {
@@ -86,7 +100,7 @@ async fn persistent_sessions_and_password_recovery_preserve_node_identity() {
 
     let response = request(&app, "POST", "/setup", None, Some(json!({"setup_token": setup_token, "node_name": "test node", "password": "initial-password-1"}))).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let first_session = cookie(&response);
+    let first_session = credentials(&response);
     assert!(management.setup_token().await.is_none());
     let response = request(&app, "POST", "/runtime/stop", Some(&first_session), None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -118,7 +132,7 @@ async fn persistent_sessions_and_password_recovery_preserve_node_identity() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let second_session = cookie(&response);
+    let second_session = credentials(&response);
 
     // A password typo is a field error. The signed-in session can retry.
     let wrong = request(
@@ -175,10 +189,10 @@ async fn persistent_sessions_and_password_recovery_preserve_node_identity() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let new_session = cookie(&response);
+    let new_session = credentials(&response);
 
     // The local recovery command uses this exact backend operation, never a core reset.
-    Backend::new(management_pool(&node.database_path()).await.unwrap())
+    Backend::new(store::connect(&node.database_path()).await.unwrap())
         .replace_password("recovered-password-3".into())
         .await
         .unwrap();
@@ -263,6 +277,7 @@ fn generated_schema_contains_each_management_operation() {
     let schema = serde_json::to_value(locall_manage::openapi()).unwrap();
     for (path, methods) in [
         ("/setup", vec!["get", "post"]),
+        ("/session/launch", vec!["post"]),
         ("/session", vec!["get", "post", "delete"]),
         ("/runtime/start", vec!["post"]),
         ("/runtime/stop", vec!["post"]),
@@ -305,12 +320,12 @@ async fn link_monitor_requires_a_session_and_a_paired_device() {
         Some(json!({ "token": management.local_token() })),
     )
     .await;
-    let cookie = cookie(&login);
+    let login = credentials(&login);
     assert_eq!(
         request(&app, "GET", "/links", None, None).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let session = Some(cookie.as_str());
+    let session = Some(&login);
     assert_eq!(
         request(&app, "GET", "/links", session, None).await.status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -396,8 +411,8 @@ async fn diagnostics_preview_and_download_include_access_without_private_configu
         Some(json!({"token": management.local_token()})),
     )
     .await;
-    let session = cookie(&login);
-    let pool = management_pool(&node.database_path()).await.unwrap();
+    let session = credentials(&login);
+    let pool = store::connect(&node.database_path()).await.unwrap();
     sqlx::raw_sql(
         r#"
         INSERT INTO devices(peer_id,name,alias,pairing_id,paired_at,mutual)
@@ -453,7 +468,7 @@ async fn diagnostics_preview_and_download_include_access_without_private_configu
 async fn a_paused_group_remains_manageable_after_a_different_channel_becomes_primary() {
     let directory = tempfile::tempdir().unwrap();
     let node = Node::open(NodeConfig::new(directory.path())).await.unwrap();
-    let pool = management_pool(&node.database_path()).await.unwrap();
+    let pool = store::connect(&node.database_path()).await.unwrap();
     // The new plan promotes the second channel to the base port. Neither saved
     // listener matches both the channel identity and its current port.
     sqlx::raw_sql(r#"
@@ -550,7 +565,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let local_session = cookie(&response);
+    let local_session = credentials(&response);
     assert_eq!(
         json_body(response).await,
         json!({"authenticated": true, "local": true})
@@ -621,7 +636,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     let local_session = response
         .headers()
         .get(header::SET_COOKIE)
-        .map(|_| cookie(&response))
+        .map(|_| credentials(&response))
         .unwrap_or(local_session);
     assert_eq!(
         json_body(response).await,
@@ -642,7 +657,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let remote_session = cookie(&response);
+    let remote_session = credentials(&response);
     assert_eq!(
         json_body(response).await,
         json!({"authenticated": true, "local": false})
@@ -655,7 +670,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     assert!(!node.settings().await.unwrap().keep_running);
 
     // Local entry presentation uses saved directory metadata even while forwarding is stopped.
-    let pool = management_pool(&node.database_path()).await.unwrap();
+    let pool = store::connect(&node.database_path()).await.unwrap();
     sqlx::query("INSERT INTO devices(peer_id,name,pairing_id,paired_at,mutual) VALUES('cached-peer','NAS','cached-pair',0,1),('other','PC','other-pair',0,1)")
         .execute(&pool).await.unwrap();
     node.set_remote_services(
@@ -743,7 +758,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     let session = login
         .headers()
         .get(header::SET_COOKIE)
-        .map(|_| cookie(&login))
+        .map(|_| credentials(&login))
         .unwrap_or(local_session);
     assert_eq!(
         json_body(request(&app, "GET", "/session", Some(&session), None).await).await["local"],
@@ -759,7 +774,7 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
     let restarted = Management::new(node, ManageConfig::default())
         .await
         .unwrap();
-    assert_eq!(restarted.local_token(), token);
+    assert_ne!(restarted.local_token(), token);
     assert_eq!(
         request(
             &restarted.router(),
@@ -770,6 +785,104 @@ async fn local_host_authenticates_without_setup_and_keeps_remote_password_indepe
         )
         .await
         .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn launch_ticket_is_single_use_and_neither_session_half_grants_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Node::open(NodeConfig::new(dir.path())).await.unwrap();
+    let host = Management::new(node, ManageConfig::default())
+        .await
+        .unwrap();
+    let app = host.router();
+    let ticket = json_body(
+        request(
+            &app,
+            "POST",
+            "/session/launch",
+            None,
+            Some(json!({"token": host.local_token()})),
+        )
+        .await,
+    )
+    .await["ticket"]
+        .clone();
+    let redeem = || {
+        request(
+            &app,
+            "POST",
+            "/session/local",
+            None,
+            Some(json!({"token": ticket})),
+        )
+    };
+    let (one, two) = tokio::join!(redeem(), redeem());
+    let (ok, reused) = if one.status().is_success() {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(reused.status(), StatusCode::FORBIDDEN);
+    let session = credentials(&ok);
+    let set_cookie = ok.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(set_cookie.contains("Path=/api/v1") && set_cookie.contains("HttpOnly"));
+    let cookie_only = Session {
+        proof: String::new(),
+        ..session.clone()
+    };
+    let status = request(&app, "GET", "/session", Some(&cookie_only), None).await;
+    assert!(!status.headers().contains_key(locall_manage::SESSION_HEADER));
+    assert_eq!(json_body(status).await["authenticated"], false);
+    for (method, path) in [
+        ("GET", "/node"),
+        ("POST", "/runtime/stop"),
+        ("DELETE", "/session"),
+    ] {
+        assert_eq!(
+            request(&app, method, path, Some(&cookie_only), None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let second = credentials(
+        &request(
+            &app,
+            "POST",
+            "/session/local",
+            None,
+            Some(json!({"token":host.local_token()})),
+        )
+        .await,
+    );
+    let mixed = Session {
+        proof: second.proof,
+        ..session.clone()
+    };
+    assert_eq!(
+        request(&app, "GET", "/node", Some(&mixed), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app, "GET", "/node", Some(&session), None)
+            .await
+            .status(),
         StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "DELETE", "/session", Some(&session), None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&app, "GET", "/node", Some(&session), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 }

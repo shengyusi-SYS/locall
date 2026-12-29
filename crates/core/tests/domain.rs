@@ -483,20 +483,23 @@ async fn explicit_web_url_is_metadata_and_can_be_cleared_without_changing_the_ta
         .await
         .unwrap();
     assert_eq!(renamed.endpoints[0].web_url, service.endpoints[0].web_url);
-    let invalid = node
-        .update_service(
-            &service.id,
-            UpdateService {
-                rule: Some(port_rule(
-                    "127.0.0.1:8080",
-                    Some("https://example.com:8080/".into()),
-                )),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(invalid.code, "INVALID_ARGUMENT");
+    for url in [
+        "https://example.com:8080/",
+        "https://user@localhost:8080/",
+        "http://:password@127.0.0.1:8080/",
+    ] {
+        let invalid = node
+            .update_service(
+                &service.id,
+                UpdateService {
+                    rule: Some(port_rule("127.0.0.1:8080", Some(url.into()))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "INVALID_ARGUMENT");
+    }
     assert!(
         node.update_service(
             &service.id,
@@ -564,8 +567,8 @@ async fn existing_port_rules_keep_their_grants_and_saved_addresses_after_upgrade
         VALUES('other','NAS','pair',0,1);
       INSERT INTO grants(peer_id,service_id,pairing_id,target_generation,grant_generation,enabled)
         VALUES('other','provided','pair',3,5,1);
-      INSERT INTO remote_services(peer_id,id,name,target_generation,available,port)
-        VALUES('other','remote','远端服务',1,1,9000);
+      INSERT INTO remote_services(peer_id,id,name,target_generation,available,port,web_url)
+        VALUES('other','remote','远端服务',1,1,9000,'http://user:password@localhost:9000/');
       INSERT INTO entries(id,peer_id,service_id,listen_addr,enabled)
         VALUES('entry','other','remote','127.0.0.1:19000',0);
     ",
@@ -593,14 +596,21 @@ async fn existing_port_rules_keep_their_grants_and_saved_addresses_after_upgrade
     assert_eq!(entry.endpoint_id, "remote");
     assert_eq!(entry.listen_addr, "127.0.0.1:19000");
     assert!(!entry.enabled);
-    assert_eq!(
-        upgraded.remote_services().await.unwrap()[0].endpoints[0].port,
-        9000
-    );
+    let remote = upgraded.remote_services().await.unwrap();
+    assert_eq!(remote[0].endpoints[0].port, 9000);
+    assert!(remote[0].endpoints[0].web_url.is_none());
+
+    let db = store::open(&path).await.unwrap();
+    sqlx::query("UPDATE service_endpoints SET web_url='http://user:password@localhost:8080/'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let published = upgraded.services_for_peer("other").await.unwrap();
+    assert_eq!(published[0].endpoints[0].port, 8080);
+    assert!(published[0].endpoints[0].web_url.is_none());
 
     upgraded.delete_service(&service.id).await.unwrap();
     assert!(upgraded.grants(&service.id).await.unwrap().is_empty());
-    let db = store::open(&path).await.unwrap();
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM service_endpoints")
         .fetch_one(&db)
         .await

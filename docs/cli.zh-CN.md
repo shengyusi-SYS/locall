@@ -7,8 +7,7 @@
 | 日常操作 | 命令 |
 | --- | --- |
 | 选择共享内容和接收设备，或先保存 | `locall service add` |
-| 接入分享链接中的服务 | `locall share accept LINK` |
-| 配对设备或继续核验 | `locall pair` |
+| 粘贴服务链接、配对或继续核验 | `locall pair` |
 | 接入已授权的服务 | `locall entry use` |
 | 查找本机网址、地址或 Moonlight 主机 | `locall entry list` |
 | 选择正在使用的服务，检查或切换路径 | `locall links --choose` |
@@ -22,11 +21,7 @@ locall service add http://localhost:8080 --name Docs
 locall service share Docs --link --qr
 ```
 
-在 **Laptop** 上把 `LINK` 换成收到的链接。需要先查看服务时加 `--preview`，预览不占领取名额。用 `-` 代替链接可从标准输入读取。
-
-```sh
-locall share accept LINK
-```
+在 **Laptop** 上运行 `locall pair`，选择 **粘贴配对邀请或服务分享链接**，避免链接进入命令历史。脚本可将链接通过标准输入传给 `locall share accept -`。加 `--preview` 只[预览服务](../SECURITY.zh-CN.md#谁能访问)，会联系提供方，不占领取名额。
 
 打开终端显示的本机网址。端口冲突时，接受建议或运行提示中的 `locall entry use` 命令。也可以修改其中的 `--port ENDPOINT=PORT` 自选本机端口。Workstation 仍使用 8080。再次打开链接会沿用本机地址。
 
@@ -94,6 +89,8 @@ locall pair open
 名为 SSH 的入口就绪后，`--details` 会给出使用实际端口的命令。SMB 入口使用非默认端口时，请确认客户端能指定端口。
 
 应用模板按组暂停、恢复和移除。Moonlight 添加主机时，默认端口只需填写主机地址，自定义端口请复制显示的完整地址。
+
+如需[批准使用方脚本](udp-adapters.md#批准使用方脚本)，先给 `locall entry use` 加上 `--review-script`。核对源码后，改用 `--approve-script` 并传入同一份输出中的 `approval` 值。
 
 ## 监测质量与选择链路
 
@@ -216,7 +213,7 @@ locall settings set --infrastructure hybrid \
 locall forwarding restart
 ```
 
-重复传入 `--relay` 或 `--discovery` 可替换相应列表，省略的设置保持原值。如只用自建中继，关闭公网发现和探测，将以下内容保存为 `network.json`，运行 `locall settings set --file network.json` 和 `locall forwarding restart`。中继需允许所有参与设备接入。
+重复传入 `--relay` 或 `--discovery` 可替换相应列表，省略的设置保持原值。中继网址可能传给对端。请使用不含账号、密码、查询参数和片段的地址。以下配置使用自建中继，关闭远程发现、QAD 和 STUN，[DNS 和其他连通性检查](../SECURITY.zh-CN.md#连接时谁能看到什么)仍可能运行。将它保存为 `network.json`，运行 `locall settings set --file network.json` 和 `locall forwarding restart`。中继需允许所有参与设备接入。
 
 ```json
 {

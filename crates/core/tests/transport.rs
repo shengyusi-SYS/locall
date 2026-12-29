@@ -251,10 +251,12 @@ async fn share_link_retries_use_one_grant_and_keep_independent_access() {
     let provider = node(&dirs.path().join("provider"), "Studio").await;
     let consumer = node(&dirs.path().join("consumer"), "Laptop").await;
     let (target, echo) = echo_target().await;
+    let origin = format!("http://localhost:{}", target.port());
+    let web_url = format!("{origin}/app?view=home#main");
     let service = provider
         .create_service(CreateService {
             name: "Echo".into(),
-            rule: port_rule(target.to_string(), None),
+            rule: port_rule(target.to_string(), Some(web_url.clone())),
             link_mode: LinkMode::Auto,
             parallel: Default::default(),
         })
@@ -273,6 +275,8 @@ async fn share_link_retries_use_one_grant_and_keep_independent_access() {
     let offer = consumer.preview_share_link(&first.text).await.unwrap();
     assert_eq!(offer.service.id, service.id);
     assert!(!offer.already_authorized);
+    assert_eq!(offer.service.endpoints[0].web_url.as_ref(), Some(&origin));
+    assert!(consumer.remote_services().await.unwrap().is_empty());
     assert!(provider.devices().await.unwrap().is_empty());
     assert!(
         provider.share_links(None).await.unwrap()[0]
@@ -285,6 +289,8 @@ async fn share_link_retries_use_one_grant_and_keep_independent_access() {
         .claim_share_link(&first.text, vec![])
         .await
         .unwrap();
+    let directory = consumer.remote_services().await.unwrap();
+    assert_eq!(directory[0].endpoints[0].web_url.as_ref(), Some(&web_url));
     let conflict = &used.conflicts[0];
     let entry = consumer
         .use_shared_service(UseService {
@@ -361,13 +367,9 @@ async fn share_link_retries_use_one_grant_and_keep_independent_access() {
     assert_eq!(used.entries.len(), 1);
     assert_eq!(consumer.devices().await.unwrap()[0].pairing_id, pairing.id);
     let third = create().await.unwrap();
-    assert!(
-        consumer
-            .preview_share_link(&third.text)
-            .await
-            .unwrap()
-            .already_authorized
-    );
+    let offer = consumer.preview_share_link(&third.text).await.unwrap();
+    assert!(offer.already_authorized);
+    assert_eq!(offer.service.endpoints[0].web_url.as_ref(), Some(&web_url));
     let again = consumer
         .claim_share_link(&third.text, vec![])
         .await

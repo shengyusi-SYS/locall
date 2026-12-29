@@ -160,7 +160,7 @@ export async function initializeNativeCapabilities() {
   }
   await App.addListener('appUrlOpen', ({ url }) => inbox.open(url));
   const launch = await App.getLaunchUrl();
-  if (launch?.url) inbox.launch(launch.url);
+  inbox.launch(launch?.url);
   const started = await NodeHost.initialize();
   setManagementUrl(started.managementUrl);
   inbox.sync(started.sharedInvitations);

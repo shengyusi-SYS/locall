@@ -135,6 +135,7 @@ impl Node {
         let available = self.service_availability().await;
         for service in &mut services {
             service.available = available.includes(service);
+            service.validate_directory_links();
         }
         Ok(services)
     }
@@ -179,6 +180,7 @@ impl State {
         let mut current = HashMap::new();
         for mut service in services {
             service.peer_id = peer.to_owned();
+            service.validate_directory_links();
             if let Some(adapter) = &mut service.adapter {
                 adapter.approved = adapter.client_digest.is_none()
                     || super::adapters::approved_source(&self.pool, peer, adapter)

@@ -325,12 +325,13 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.to_ascii_lowercase().contains("x-locall-session:"));
         assert_eq!(host.status().await.unwrap().setup_token, first.setup_token);
 
         let reopened = MobileHost::new(data_dir, "另一系统名称".into());
         let resumed = reopened.resume().await.unwrap();
         assert_eq!(resumed.state, "stopped");
-        assert_eq!(resumed.setup_token, first.setup_token);
+        assert_ne!(resumed.setup_token, first.setup_token);
         assert!(reopened.start_on_boot().await.unwrap());
         assert_eq!(
             reopened

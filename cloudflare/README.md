@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-Run a WebSocket relay and signed Pkarr discovery on one Cloudflare Worker. Deploy once for all participating devices. Use **Hybrid** to add a path alongside public iroh services, or **Private only** to use only your configured services.
+Run a WebSocket relay and signed Pkarr discovery on one Cloudflare Worker. Deploy once for all participating devices. **Hybrid** adds your services alongside public iroh services. **Private only** restricts relays and remote discovery to the configured sites. DNS and connectivity checks can still make other network requests.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/shengyusi-SYS/locall-relay)
 

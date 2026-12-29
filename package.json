@@ -31,7 +31,7 @@
   "devDependencies": {
     "@types/bun": "1.4.5",
     "i18next": "catalog:",
-    "sharp": "0.34.5",
+    "sharp": "0.35.5",
     "typescript": "catalog:"
   }
 }

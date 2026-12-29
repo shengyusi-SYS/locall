@@ -4,10 +4,10 @@ import { resolve } from 'node:path';
 import { bun, capture, root, run, spawn } from './run';
 
 const args = Bun.argv.slice(2);
-const backend = ['cargo', 'run', '--locked', '-p', 'locall-daemon', '--'];
+const backend = ['cargo', 'run', '--quiet', '--locked', '-p', 'locall-daemon', '--'];
 
 if (args[0] === '--locall') {
-  await run([...backend, ...(args.length > 1 ? args.slice(1) : ['--help'])]);
+  process.exitCode = await spawn([...backend, ...(args.length > 1 ? args.slice(1) : ['--help'])]).exited;
 } else if (args.includes('--help')) {
   console.log('bun run dev [Vite options]       Start the backend and WebUI\nbun run dev web [Vite options]   Start the WebUI only\nbun run locall [arguments]       Run the CLI with the shared node data');
 } else {

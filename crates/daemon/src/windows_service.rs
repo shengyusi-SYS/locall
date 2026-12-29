@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use tokio_util::sync::CancellationToken;
 
-use super::{Backend, FileConfig, RunArgs, management_pool, run};
+use super::{Backend, FileConfig, RunArgs, run, store};
 
 const NAME: &str = "locall";
 static CONTEXT: OnceLock<(PathBuf, FileConfig, RunArgs)> = OnceLock::new();
@@ -37,12 +37,7 @@ pub enum ServiceCommand {
     Run(RunArgs),
 }
 
-pub async fn execute(
-    command: ServiceCommand,
-    data_dir: PathBuf,
-    config: FileConfig,
-    config_path: Option<PathBuf>,
-) -> Result<()> {
+pub async fn execute(command: ServiceCommand, data_dir: PathBuf, config: FileConfig) -> Result<()> {
     match command {
         ServiceCommand::Install {
             account,
@@ -51,7 +46,7 @@ pub async fn execute(
             let directory = data_dir.canonicalize().context(tr!("runtime.init"))?;
             let database = locall_core::store::database_path(&directory);
             if !database.is_file()
-                || Backend::new(management_pool(&database).await?)
+                || Backend::new(store::connect(&database).await?)
                     .administrator()
                     .await?
                     .is_none()
@@ -64,7 +59,7 @@ pub async fn execute(
                 ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
             )?;
             let mut arguments = vec![OsString::from("--data-dir"), directory.into_os_string()];
-            if let Some(path) = config_path {
+            if let Some(path) = config.source {
                 arguments.extend([
                     OsString::from("--config"),
                     path.canonicalize()?.into_os_string(),

@@ -19,6 +19,7 @@ mod services;
 pub(crate) mod settings;
 mod share_links;
 mod tuning;
+mod web_links;
 
 pub(crate) use history::PairingRoute;
 pub use pairing::{PairingScope, decode_invitation, verification_code};
@@ -71,21 +72,19 @@ type Operation = Box<dyn for<'a> FnOnce(&'a mut State) -> BoxFuture<'a, ()> + Se
 
 impl Node {
     pub async fn open(config: NodeConfig) -> Result<Self> {
-        #[cfg(unix)]
-        let existed = config.data_dir.exists();
-        std::fs::create_dir_all(&config.data_dir).map_err(|_| {
+        store::create_data_dir(&config.data_dir).map_err(|_| {
             CoreError::new("STORAGE_FAILURE", "Could not create the data directory")
         })?;
         #[cfg(unix)]
-        if !existed {
+        {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| {
-                    CoreError::new(
-                        "STORAGE_FAILURE",
-                        "Could not set data directory permissions",
-                    )
-                })?;
+            if config
+                .data_dir
+                .metadata()
+                .is_ok_and(|dir| dir.permissions().mode() & 0o022 != 0)
+            {
+                tracing::warn!("other accounts may be able to modify the Locall data directory");
+            }
         }
         let database_path = store::database_path(&config.data_dir);
         let pool = store::open(&database_path).await?;

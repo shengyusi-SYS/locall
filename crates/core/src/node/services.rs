@@ -331,7 +331,11 @@ impl super::runtime::State {
             link_mode: service.link_mode,
             parallel: service.parallel,
             peer_id: self.device_id.clone(),
-            endpoints: remote_endpoints(&service.endpoints)?,
+            endpoints: service
+                .endpoints
+                .into_iter()
+                .map(RemoteEndpoint::try_from)
+                .collect::<Result<_>>()?,
             id: service.id,
             name: service.name,
             target_generation: service.target_generation,
@@ -402,28 +406,30 @@ pub(super) fn binding(row: &SqliteRow) -> Result<Option<AdapterBinding>> {
         .map(|v| v.0))
 }
 
-fn service_from_row(row: &SqliteRow, endpoints: Vec<ServiceEndpoint>) -> Result<Service> {
+fn service_from_row(row: &SqliteRow, mut endpoints: Vec<ServiceEndpoint>) -> Result<Service> {
+    for endpoint in &mut endpoints {
+        endpoint.restore_web_url();
+    }
     Ok(Service {
         endpoints,
         ..Service::from_row(row)?
     })
 }
 
-pub(super) fn remote_endpoints(endpoints: &[ServiceEndpoint]) -> Result<Vec<RemoteEndpoint>> {
-    endpoints
-        .iter()
-        .map(|endpoint| {
-            Ok(RemoteEndpoint {
-                protocol: endpoint.protocol,
-                channel: endpoint.channel.clone(),
-                id: endpoint.id.clone(),
-                name: endpoint.name.clone(),
-                web_url: endpoint.web_url.clone(),
-                port: loopback_address(&endpoint.target)?.port(),
-                state: endpoint.state.clone(),
-            })
+impl TryFrom<ServiceEndpoint> for RemoteEndpoint {
+    type Error = CoreError;
+
+    fn try_from(endpoint: ServiceEndpoint) -> Result<Self> {
+        Ok(Self {
+            protocol: endpoint.protocol,
+            channel: endpoint.channel,
+            id: endpoint.id,
+            name: endpoint.name,
+            web_url: endpoint.web_url,
+            port: loopback_address(&endpoint.target)?.port(),
+            state: endpoint.state,
         })
-        .collect()
+    }
 }
 
 pub(super) async fn put_endpoint(

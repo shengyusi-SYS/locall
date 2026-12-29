@@ -112,18 +112,18 @@ impl Backend {
 
     /// Used by an authenticated password change or an explicitly local recovery command.
     /// axum-login compares session_auth_hash on every request, invalidating old sessions.
-    pub async fn replace_password(&self, password: String) -> Result<(), AuthError> {
+    pub async fn replace_password(&self, password: String) -> Result<Administrator, AuthError> {
         let password_hash = hash_password(password).await?;
         let result =
             sqlx::query("UPDATE manage_admin SET password_hash = ?, updated_at = ? WHERE id = 1")
-                .bind(password_hash)
+                .bind(&password_hash)
                 .bind(locall_core::model::now_ms())
                 .execute(&self.pool)
                 .await?;
         if result.rows_affected() != 1 {
             return Err(AuthError::NotInitialized);
         }
-        Ok(())
+        Ok(Administrator { password_hash })
     }
 }
 

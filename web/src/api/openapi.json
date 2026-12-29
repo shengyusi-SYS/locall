@@ -2,12 +2,12 @@
   "openapi": "3.1.0",
   "info": {
     "title": "locall management API",
-    "description": "Single-node management. Authenticated routes use a persistent HttpOnly session cookie. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds.",
+    "description": "Single-node management. Sign-in sets an HttpOnly cookie and returns X-Locall-Session. Send both on authenticated requests. Mutating requests require X-Locall-Request: 1. All timestamps are UTC milliseconds.",
     "license": {
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
     },
-    "version": "0.2.0"
+    "version": "0.2.1"
   },
   "paths": {
     "/api/v1/adapters": {
@@ -1368,7 +1368,9 @@
     },
     "/api/v1/password": {
       "put": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "change_password",
         "requestBody": {
           "content": {
@@ -2030,7 +2032,9 @@
     },
     "/api/v1/session": {
       "get": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "session_status",
         "responses": {
           "200": {
@@ -2046,7 +2050,9 @@
         }
       },
       "post": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -2092,7 +2098,9 @@
         }
       },
       "delete": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "logout",
         "responses": {
           "204": {
@@ -2101,9 +2109,52 @@
         }
       }
     },
+    "/api/v1/session/launch": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Only the process host can mint a ticket. Neither a browser session nor a\nprevious ticket is sufficient. Tickets expire in memory on restart.",
+        "operationId": "launch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LaunchTicket"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoreError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/session/local": {
       "post": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "local_login",
         "requestBody": {
           "content": {
@@ -2203,7 +2254,9 @@
     },
     "/api/v1/setup": {
       "get": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "setup_status",
         "responses": {
           "200": {
@@ -2219,7 +2272,9 @@
         }
       },
       "post": {
-        "tags": [],
+        "tags": [
+          "sessions"
+        ],
         "operationId": "setup",
         "requestBody": {
           "content": {
@@ -3898,6 +3953,17 @@
           "disabled",
           "unavailable"
         ]
+      },
+      "LaunchTicket": {
+        "type": "object",
+        "required": [
+          "ticket"
+        ],
+        "properties": {
+          "ticket": {
+            "type": "string"
+          }
+        }
       },
       "LinkChange": {
         "type": "string",

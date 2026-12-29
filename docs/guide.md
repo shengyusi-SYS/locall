@@ -1,6 +1,6 @@
 # Use a shared service
 
-[Quick start](../README.md) · [简体中文](guide.zh-CN.md) · [CLI](cli.md)
+[Quick start](../README.md) · [简体中文](guide.zh-CN.md) · [CLI](cli.md) · [Security and privacy](../SECURITY.md)
 
 Open the service under **Shared with you** and enter the **Local entry** address in your app. Keep the original service running on the other device and enable forwarding on both.
 
@@ -27,6 +27,8 @@ Locall tries the original port first. Here the phone was already using `8080`, s
 **Service** is the default. Edit its existing targets to move ports and keep sharing. On desktop, Locall checks local listeners when you enter a port. Choose the app protocol if both TCP and UDP are present. If nothing is listening, Locall assumes TCP. Specify UDP explicitly in that case.
 
 ## Send or receive a share link
+
+Anyone who gets the link can claim a slot. To share with a specific device, [pair it first](#pair-devices-you-use-regularly). Sharing a site opens its service port, including other paths. Keep [your application’s sign-in](../SECURITY.md) enabled and remove login tokens from the URL.
 
 1. Under **On this device**, choose **Share → Share link** next to a service. For a new service, choose **Share service**, enter the target and select **Create and continue**.
 2. Choose an **Access duration**. The **Device limit** defaults to one. Raise it to share with a group. Choose **Create link**, then send the link or show the QR code. You can leave the page once you’ve sent it. Keep forwarding and the original app running.
@@ -116,12 +118,12 @@ The provider sets **Edit service → Connection limits**. **Auto** lets either s
 
 | Settings tab | What it controls |
 | --- | --- |
-| **Device & startup** | Device name, ID and startup options. On desktop, Locall keeps running after you close the browser. Android shows a notification while forwarding. iOS may suspend forwarding in the background. |
+| **Device & startup** | Device name, ID and startup options. On desktop, Locall keeps running after you close the browser. On Android, forwarding can stay active with notifications off. Stop it in the app. iOS may suspend forwarding in the background. |
 | **Network** | Local discovery, fixed direct port, outbound network, discovery and relays, and transport tuning. Local discovery is on by default and exposes the device ID to nearby devices. |
 | **App adapters** | Import and manage adapter packages. |
 | **Dashboard access** | Admin password and desktop dashboard address. Restart Locall to apply an address change. |
 
-Locall follows system routing by default. If a VPN affects connections, try **Prefer physical networks**. On Android, the default for this mode is to use mobile data only when both Wi-Fi and Ethernet are disconnected. To avoid cellular traffic, set **Use mobile data** to **Never**. Forwarding resumes when Wi-Fi or Ethernet reconnects.
+Locall follows system routing by default. **Prefer physical networks** can route connections outside a VPN. In this mode, Android uses mobile data by default only when both Wi-Fi and Ethernet are disconnected. **Use mobile data → Never** makes connections covered by this setting wait for Wi-Fi or Ethernet.
 
 Choose **Save network settings**, then **Restart forwarding to apply**. All pending network changes take effect together. This interrupts active connections. If forwarding is off, changes apply at the next start. To tune a single service, open its **Transport tuning** panel. Choose **Use global settings** to return to the device defaults.
 

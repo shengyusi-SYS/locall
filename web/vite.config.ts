@@ -4,6 +4,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const apiUrl = process.env.LOCALL_API_URL ?? 'http://127.0.0.1:13131';
+const tokenFile = process.env.LOCALL_LOCAL_TOKEN_FILE;
 
 export default defineConfig({
   plugins: [react(), {
@@ -11,12 +12,18 @@ export default defineConfig({
     apply: 'serve',
     configureServer(server) {
       const dir = process.env.LOCALL_DEV_WEB_DIR;
+      if (!dir && !tokenFile) return;
+      const target = new URL(apiUrl);
+      if (server.config.server.host !== '127.0.0.1' || server.config.server.cors
+        || !['127.0.0.1', '[::1]'].includes(target.hostname)
+        || !['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+        throw new Error('Local sign-in requires a loopback API and --host 127.0.0.1 without CORS');
+      }
       if (!dir) return;
-      if (server.config.server.host !== '127.0.0.1') throw new Error('The local management session requires --host 127.0.0.1');
       server.httpServer?.once('listening', () => {
         const address = server.httpServer?.address();
         if (!address || typeof address === 'string') return;
-        // Vite injects the local session itself. Preserve deep links, never forward the token.
+        // Preserve the launch ticket and invitation across the development redirect.
         writeFileSync(resolve(dir, 'index.html'), `<!doctype html><title>Locall</title><script>
           const target = new URL('http://127.0.0.1:${address.port}');
           target.pathname = location.pathname;
@@ -28,13 +35,17 @@ export default defineConfig({
         </script>`);
       });
     },
-    transformIndexHtml() {
-      const path = process.env.LOCALL_LOCAL_TOKEN_FILE;
-      if (!path) return [];
-      try {
-        const token = readFileSync(path, 'utf8').trim();
-        return [{ tag: 'script', children: `sessionStorage.setItem('locall.local-token',${JSON.stringify(token)})`, injectTo: 'head-prepend' }];
-      } catch { return []; }
+    async transformIndexHtml() {
+      if (!tokenFile) return [];
+      const token = readFileSync(tokenFile, 'utf8').trim();
+      const response = await fetch(new URL('/api/v1/session/launch', apiUrl), {
+        method: 'POST', redirect: 'error',
+        headers: { 'Content-Type': 'application/json', 'X-Locall-Request': '1' },
+        body: JSON.stringify({ token }),
+      });
+      if (!response.ok) throw new Error('Could not issue a local launch ticket');
+      const { ticket } = await response.json() as { ticket: string };
+      return [{ tag: 'meta', attrs: { name: 'locall-launch', content: ticket }, injectTo: 'head-prepend' }];
     },
   }],
   build: {
@@ -53,6 +64,7 @@ export default defineConfig({
     },
   },
   server: {
+    cors: tokenFile || process.env.LOCALL_DEV_WEB_DIR ? false : undefined,
     proxy: {
       '/api': {
         target: apiUrl,

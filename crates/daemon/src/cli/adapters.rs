@@ -347,13 +347,35 @@ pub(crate) struct ScriptApproval {
     #[arg(long, conflicts_with = "approve_script")]
     review_script: bool,
     #[arg(help = tr!("help.approve"))]
-    #[arg(long, value_name = "DIGEST")]
+    #[arg(long, value_name = "APPROVAL")]
     approve_script: Option<String>,
 }
 
 impl ScriptApproval {
     pub(super) fn requested(&self) -> bool {
         self.review_script || self.approve_script.is_some()
+    }
+
+    fn checked_approval(
+        &self,
+        peer: &str,
+        package_digest: &str,
+        script_digest: &str,
+    ) -> Result<String> {
+        // Match the scope of the saved approval across services on this provider.
+        let revision = serde_json::to_vec(&[peer, package_digest, script_digest])?;
+        let approval = format!("v1-{}", adapter::digest(&revision));
+        if self
+            .approve_script
+            .as_ref()
+            .is_some_and(|id| id != &approval)
+        {
+            bail!(CoreError::new(
+                "SERVICE_RULE_CHANGED",
+                tr!("adapter.mismatch")
+            ));
+        }
+        Ok(approval)
     }
 
     pub(super) async fn prepare(
@@ -372,16 +394,7 @@ impl ScriptApproval {
             }
             return Ok(true);
         };
-        if self
-            .approve_script
-            .as_ref()
-            .is_some_and(|id| id != &package.digest)
-        {
-            bail!(CoreError::new(
-                "SERVICE_RULE_CHANGED",
-                tr!("adapter.mismatch")
-            ));
-        }
+        let approval = self.checked_approval(&service.peer_id, &package.digest, expected)?;
         if package.approved && !self.review_script {
             return Ok(true);
         }
@@ -402,7 +415,13 @@ impl ScriptApproval {
         }
         if self.review_script {
             show(
-                json!({"peer_id":service.peer_id,"service":service.name,"adapter":package,"source":source}),
+                json!({
+                    "peer_id": service.peer_id,
+                    "service": service.name,
+                    "adapter": package,
+                    "source": source,
+                    "approval": approval,
+                }),
                 true,
                 &[],
                 "",
@@ -423,4 +442,27 @@ impl ScriptApproval {
         control.send(Method::POST, &path, &script).await?;
         Ok(true)
     }
+}
+
+#[test]
+fn script_approval_requires_the_reviewed_provider_package_and_source() {
+    let package = adapter::digest(b"package");
+    let script = adapter::digest(b"source");
+    let reviewed = ScriptApproval::default()
+        .checked_approval("peer", &package, &script)
+        .unwrap();
+    let mut request = ScriptApproval {
+        review_script: false,
+        approve_script: Some(reviewed),
+    };
+    request.checked_approval("peer", &package, &script).unwrap();
+    assert!(
+        request
+            .checked_approval("other", &package, &script)
+            .is_err()
+    );
+    assert!(request.checked_approval("peer", "other", &script).is_err());
+    assert!(request.checked_approval("peer", &package, "other").is_err());
+    request.approve_script = Some(package.clone());
+    assert!(request.checked_approval("peer", &package, &script).is_err());
 }

@@ -73,9 +73,33 @@ export function businessErrorText({ code, message }: BusinessError): string {
     ? t(fallback) : message);
 }
 
+// The cookie is shared across ports. This second half stays on the management
+// origin so a forwarded website never receives both through a normal request.
+export const bindingKey = 'locall.session-binding';
+const sessionHeader = 'X-Locall-Session';
+let memoryBinding: string | null = null;
+
+function binding() {
+  if (!window.locallHost) {
+    try { return window.localStorage.getItem(bindingKey) ?? memoryBinding; } catch { /* Storage disabled */ }
+  }
+  return memoryBinding;
+}
+
+export function storeBinding(value: string | null) {
+  memoryBinding = value;
+  if (window.locallHost) return;
+  try {
+    if (value) window.localStorage.setItem(bindingKey, value);
+    else window.localStorage.removeItem(bindingKey);
+    memoryBinding = null;
+  } catch { /* Keep this tab usable without browser storage. */ }
+}
+
 export const api = createClient<paths>({
   baseUrl: window.location.origin,
   credentials: 'same-origin',
+  redirect: 'error',
   fetch: (request) => window.locallHost?.fetch
     ? window.locallHost.fetch(request)
     : window.fetch(request),
@@ -83,10 +107,20 @@ export const api = createClient<paths>({
 
 api.use({
   onRequest({ request }) {
+    const url = new URL(request.url);
+    if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/v1/')) {
+      throw new Error('Unexpected management URL');
+    }
+    const proof = binding();
+    if (proof) request.headers.set(sessionHeader, proof);
     if (!['GET', 'HEAD'].includes(request.method)) request.headers.set('X-Locall-Request', '1');
   },
-  async onResponse({ response, schemaPath }) {
-    if (response.ok) return;
+  async onResponse({ request, response, schemaPath }) {
+    if (response.ok) {
+      const proof = response.headers.get(sessionHeader);
+      if (proof) storeBinding(proof);
+      return;
+    }
     let detail: BusinessError = { code: 'INTERNAL_ERROR', message: response.statusText };
     try {
       const body: unknown = await response.clone().json();
@@ -95,7 +129,9 @@ api.use({
         detail = { code: body.code, message: body.message };
       }
     } catch { /* The server may be unavailable before it can return JSON. */ }
-    if (response.status === 401 && !['/api/v1/session', '/api/v1/session/local'].includes(schemaPath)) {
+    if (response.status === 401 && request.headers.get(sessionHeader) === binding()
+      && !['/api/v1/session', '/api/v1/session/local'].includes(schemaPath)) {
+      storeBinding(null);
       window.dispatchEvent(new Event('locall:session-expired'));
     }
     throw new ApiError(response.status, detail);

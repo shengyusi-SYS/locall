@@ -1,64 +1,57 @@
 //! The desktop entry point reuses the node process and passes invitations to its WebUI.
 use std::{
-    fs::{File, OpenOptions, TryLockError},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use locall_manage::{DesktopHost, ManageConfig};
-use reqwest::Method;
 use serde_json::{Value, json};
 use url::{Url, form_urlencoded};
 
 use crate::{
     cli,
     control::{Control, Options},
+    host::{self, HostLock},
+    host_config::{self, FileConfig},
 };
 
-pub async fn open(
-    data_dir: &Path,
-    config: Option<&Path>,
-    web_dir: Option<&Path>,
-    uri: Option<&str>,
-) -> Result<()> {
+pub async fn open(data_dir: &Path, config: FileConfig, uri: Option<&str>) -> Result<()> {
     let invitation = invitation(uri)?;
-    let url = start(data_dir, config, web_dir).await?;
-    let url = launcher_url(url.as_str(), invitation)?;
+    let url = start(data_dir, config).await?;
+    open_dashboard(data_dir, url, invitation).await
+}
+
+async fn open_dashboard(data_dir: &Path, url: Url, invitation: Option<&str>) -> Result<()> {
+    let ticket = Control::launch_ticket(data_dir, &url).await?;
+    let url = launcher_url(url, ticket.as_deref(), invitation);
     webbrowser::open(url.as_str()).map_err(|_| anyhow::anyhow!(tr!("start.browser")))
 }
 
-pub async fn start(data_dir: &Path, config: Option<&Path>, web_dir: Option<&Path>) -> Result<Url> {
-    if let Some(lock) = try_lock_data_dir(data_dir)? {
-        // Clear a previous process's address while we still own its process lock.
-        let _ = std::fs::remove_file(data_dir.join("management.url"));
-        let saved_config = data_dir.join("host-config.json");
-        let config = config.or_else(|| saved_config.is_file().then_some(saved_config.as_path()));
-        let saved_web_dir = if web_dir.is_none() {
-            config
-                .and_then(|path| std::fs::read(path).ok())
-                .and_then(|bytes| serde_json::from_slice::<ManageConfig>(&bytes).ok())
-                .map(|config| config.web_dir)
-        } else {
-            None
+pub(crate) fn open_running(runtime: &tokio::runtime::Handle, data_dir: PathBuf) {
+    runtime.spawn(async move {
+        let result = match host::address(&data_dir) {
+            Ok(url) => open_dashboard(&data_dir, url, None).await,
+            Err(error) => Err(error),
         };
-        let web_dir = web_dir
-            .map(Path::to_path_buf)
-            .or(saved_web_dir)
-            .unwrap_or_else(super::default_web_dir);
-        let host = desktop_host(data_dir, config, &web_dir)?;
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not open the dashboard");
+        }
+    });
+}
+
+pub async fn start(data_dir: &Path, config: FileConfig) -> Result<Url> {
+    if let Some(lock) = HostLock::try_acquire(data_dir)? {
+        let (host, config_path) = config.launcher(data_dir)?;
         drop(lock);
         if !host.start().await.map_err(|error| error.0)? {
-            spawn_detached(data_dir, config)?;
+            spawn_detached(data_dir, config_path.as_deref())?;
         }
     }
 
     // Management writes the launch address once its listener is bound.
     for _ in 0..200 {
-        if let Ok(saved) = std::fs::read_to_string(data_dir.join("management.url"))
-            && let Ok(url) = launcher_url(saved.trim(), None)
-        {
+        if let Ok(url) = host::address(data_dir) {
             return Ok(url);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -69,22 +62,8 @@ pub async fn start(data_dir: &Path, config: Option<&Path>, web_dir: Option<&Path
     ))
 }
 
-pub fn desktop_host(data_dir: &Path, config: Option<&Path>, web_dir: &Path) -> Result<DesktopHost> {
-    let data_dir = data_dir.canonicalize()?;
-    let primary = super::default_data_dir()
-        .canonicalize()
-        .is_ok_and(|path| path == data_dir);
-    Ok(DesktopHost::new(
-        std::env::current_exe()?,
-        data_dir,
-        std::path::absolute(web_dir)?,
-        config.map(Path::canonicalize).transpose()?,
-        primary,
-    ))
-}
-
 fn spawn_detached(data_dir: &Path, config: Option<&Path>) -> Result<()> {
-    let log = OpenOptions::new()
+    let log = locall_core::store::private_write_options()
         .create(true)
         .append(true)
         .open(data_dir.join("launcher.log"))
@@ -117,62 +96,21 @@ fn spawn_detached(data_dir: &Path, config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-pub fn lock_data_dir(directory: &Path) -> Result<File> {
-    try_lock_data_dir(directory)?
-        .ok_or(TryLockError::WouldBlock)
-        .context(tr!("runtime.locked"))
-}
-
-pub fn try_lock_data_dir(directory: &Path) -> Result<Option<File>> {
-    #[cfg(unix)]
-    let existed = directory.exists();
-    std::fs::create_dir_all(directory).context(tr!("runtime.create"))?;
-    #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let file = locall_core::store::private_write_options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .open(directory.join("node.lock"))
-        .context(tr!("runtime.lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(error) => Err(error).context(tr!("runtime.locked")),
-    }
-}
-
-pub fn running(data_dir: &Path) -> Result<bool> {
-    if !data_dir.join("node.lock").try_exists()? {
-        return Ok(false);
-    }
-    Ok(try_lock_data_dir(data_dir)?.is_none())
-}
-
 pub async fn stop(data_dir: &Path, options: &Options) -> Result<()> {
     if options.url.is_some() {
         bail!(tr!("start.stopLocal"));
     }
-    if !data_dir.join("node.lock").try_exists()? {
+    if !host::has_lock_file(data_dir)? {
         return Ok(());
     }
-    if running(data_dir)?
-        && let Ok(control) = Control::connect(data_dir, options).await
-    {
-        if control
-            .send(Method::POST, &["host", "stop"], &())
+    if host::running(data_dir)?
+        && Control::with_session(data_dir, options, Control::stop_host)
             .await
             .is_ok()
-        {
-            wait_stopped(data_dir).await?;
-        } else {
-            control.logout().await;
-        }
+    {
+        wait_stopped(data_dir).await?;
     }
-    desktop_host(data_dir, None, &super::default_web_dir())?
+    host_config::desktop_host(data_dir, None, None)?
         .stop()
         .await
         .map_err(|error| error.0)?;
@@ -181,7 +119,7 @@ pub async fn stop(data_dir: &Path, options: &Options) -> Result<()> {
 
 async fn wait_stopped(data_dir: &Path) -> Result<()> {
     for _ in 0..100 {
-        if !running(data_dir)? {
+        if !host::running(data_dir)? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -191,7 +129,7 @@ async fn wait_stopped(data_dir: &Path) -> Result<()> {
 
 pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
     if options.url.is_none() {
-        if !running(data_dir)? {
+        if !host::running(data_dir)? {
             return cli::show(
                 json!({ "running": false }),
                 options.json,
@@ -199,7 +137,7 @@ pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
                 tr!("start.stopped"),
             );
         }
-        if !data_dir.join("management.url").is_file() {
+        if !host::ready(data_dir) {
             return cli::show(
                 json!({ "running": true, "ready": false }),
                 options.json,
@@ -208,11 +146,11 @@ pub async fn status(data_dir: &Path, options: &Options) -> Result<()> {
             );
         }
     }
-    let control = Control::connect(data_dir, options).await?;
-    let node: Result<Value> = control.get(&["node"]).await;
-    control.logout().await;
-    let node = node?;
-    let address = control.origin();
+    let (address, node) = Control::with_session(data_dir, options, async |control| {
+        let node: Value = control.get(&["node"]).await?;
+        Ok((control.origin().to_owned(), node))
+    })
+    .await?;
     let name = node["name"].as_str().unwrap_or("Locall");
     let version = node["version"].as_str().unwrap_or("—");
     let active = node["active_flows"].as_u64().unwrap_or_default();
@@ -257,19 +195,17 @@ fn invitation(uri: Option<&str>) -> Result<Option<&str>> {
     }
 }
 
-fn launcher_url(saved: &str, invitation: Option<&str>) -> Result<Url> {
-    let mut url = Url::parse(saved).context(tr!("start.entry"))?;
-    let token = form_urlencoded::parse(url.fragment().unwrap_or_default().as_bytes())
-        .find(|(key, _)| key == "local-token")
-        .map(|(_, value)| value.into_owned())
-        .context(tr!("start.entry"))?;
+fn launcher_url(mut url: Url, ticket: Option<&str>, invitation: Option<&str>) -> Url {
     let mut fragment = form_urlencoded::Serializer::new(String::new());
-    fragment.append_pair("local-token", &token);
+    if let Some(ticket) = ticket {
+        fragment.append_pair("launch", ticket);
+    }
     if let Some(invitation) = invitation {
         fragment.append_pair("invitation", invitation);
     }
-    url.set_fragment(Some(&fragment.finish()));
-    Ok(url)
+    let fragment = fragment.finish();
+    url.set_fragment((!fragment.is_empty()).then_some(&fragment));
+    url
 }
 
 #[cfg(test)]
@@ -280,14 +216,14 @@ mod tests {
     fn invitations_stay_in_the_fragment_alongside_local_authentication() {
         let invitation = "locall://invite/v2/opaque-pairing-token";
         let url = launcher_url(
-            "http://127.0.0.1:3000/#local-token=local-credential",
+            Url::parse("http://127.0.0.1:13131").unwrap(),
+            Some("one-time-ticket"),
             Some(invitation),
-        )
-        .unwrap();
+        );
         assert!(url.query().is_none());
         let values = form_urlencoded::parse(url.fragment().unwrap().as_bytes())
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(values["local-token"], "local-credential");
+        assert_eq!(values["launch"], "one-time-ticket");
         assert_eq!(values["invitation"], invitation);
     }
 

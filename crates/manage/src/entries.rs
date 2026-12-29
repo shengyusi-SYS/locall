@@ -6,7 +6,6 @@ use locall_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use url::Url;
 use utoipa::ToSchema;
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -57,17 +56,6 @@ impl EntryAccess {
     }
 }
 
-fn web_url(listen: &str, web_url: &str) -> Option<String> {
-    let address: SocketAddr = listen.parse().ok()?;
-    let mut url = Url::parse(web_url).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    url.set_ip_host(address.ip()).ok()?;
-    url.set_port(Some(address.port())).ok()?;
-    Some(url.into())
-}
-
 fn outgoing<'a>(entry: &Entry, node: &'a NodeView) -> Option<&'a ServiceConnection> {
     node.service_connection(
         ServiceDirection::Outgoing,
@@ -98,7 +86,7 @@ impl EntryView {
             link_mode: service.map(|s| s.link_mode),
             parallel: service.map(|s| s.parallel),
             peer_name: peer_name.map(str::to_owned),
-            web_url: endpoint.and_then(|ep| web_url(&entry.listen_addr, ep.web_url.as_deref()?)),
+            web_url: endpoint.and_then(|ep| ep.entry_url(&entry.listen_addr)),
             entry,
         }
     }

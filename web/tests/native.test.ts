@@ -24,7 +24,7 @@ let scannerListenerRemovalError = false;
 mock.module('@capacitor/browser', () => ({ Browser: { open: async ({ url }: { url: string }) => { openedUrls.push(url); } } }));
 
 mock.module('@capacitor/app', () => ({ App: {
-  getLaunchUrl: async () => ({ url: 'locall://invite?invitation=launch-token' }),
+  getLaunchUrl: async () => ({ url: 'locall://invite?invitation=locall%3A%2F%2Finvite%2Fv2%2Flaunch-token' }),
   addListener: async (name: string, listener: (event: any) => void) => {
     appListeners.set(name, listener);
     return { remove: async () => { appListeners.delete(name); } };
@@ -128,25 +128,37 @@ test('Android system bars follow theme changes without restarting the app', () =
 });
 
 test('acknowledges the normalized cold-start invitation', async () => {
-  expect(await host().getPendingInvitations!()).toContain('launch-token');
-  await host().acknowledgeInvitation!('launch-token');
-  expect(await host().getPendingInvitations!()).not.toContain('launch-token');
+  const link = 'locall://invite/v2/launch-token';
+  expect(await host().getPendingInvitations!()).toContain(link);
+  await host().acknowledgeInvitation!(link);
+  expect(await host().getPendingInvitations!()).not.toContain(link);
+  expect(storage.get('locall:incoming-invitations')).not.toContain('launch-token');
 });
 
 test('keeps incoming invitations while the authenticated UI is unmounted', async () => {
-  shareListener?.({ texts: ['locall://invite?invite=shared-token'] });
-  appListeners.get('appUrlOpen')?.({ url: 'locall://invite?invitation=warm-token' });
+  const incoming = 'locall://invite/share/shared-token';
+  const warm = 'locall://invite/v2/warm-token';
+  shareListener?.({ texts: [`locall://invite?invite=${encodeURIComponent(incoming)}`] });
+  appListeners.get('appUrlOpen')?.({ url: warm });
   const pending = await host().getPendingInvitations!();
-  expect(pending).toContain('shared-token');
-  expect(pending).toContain('warm-token');
+  expect(pending).toContain(incoming);
+  expect(pending).toContain(warm);
 });
 
-test('normalizes shared links before delivering them to the UI', async () => {
+test('only the first invitation from shared text reaches the UI and storage', async () => {
   const received: string[] = [];
   const remove = host().onInvitation!((value) => received.push(value));
   await tick();
-  shareListener?.({ texts: ['locall://invite?invite=another-token'] });
-  expect(received).toEqual(['another-token']);
+  const first = 'locall://invite/share/another_token-1';
+  shareListener?.({ texts: [
+    'private-note', 'locall://invite?invite=private-note', 'locall://invite/unknown/private-note',
+    `private-note ${first}?extra=private-note locall://invite/v2/not-selected`,
+  ] });
+  expect(received).toEqual([first]);
+  expect(storage.get('locall:incoming-invitations')).not.toContain('private-note');
+  expect(storage.get('locall:incoming-invitations')).not.toContain('not-selected');
+  await host().acknowledgeInvitation!(first);
+  expect(storage.get('locall:incoming-invitations')).not.toContain(first);
   remove();
 });
 
@@ -210,16 +222,17 @@ test('iOS shares survive resume until accepted or dismissed, including duplicate
   ];
   appListeners.get('appStateChange')!({ isActive: true });
   await tick();
-  expect(delivered).toEqual([message, second.text]);
+  expect(delivered).toEqual([first, second.text]);
   expect(sharedInvitations).toHaveLength(4);
   failAcknowledgement = true;
   await host().acknowledgeInvitation!(first);
   failAcknowledgement = false;
-  expect(await host().getPendingInvitations!()).not.toContain(message);
+  expect(await host().getPendingInvitations!()).not.toContain(first);
+  expect(storage.get('locall:incoming-invitations')).not.toContain(first);
   appListeners.get('appStateChange')!({ isActive: true });
   await tick();
   remove();
-  expect(delivered).toEqual([message, second.text]);
+  expect(delivered).toEqual([first, second.text]);
   expect(sharedInvitations).toEqual([second]);
   await host().acknowledgeInvitation!(second.text);
 
@@ -309,15 +322,17 @@ test('back closes an open menu before the dialog and route history', () => {
 });
 
 test('restores unconsumed invitations after a WebView reload without replaying the acknowledged launch', async () => {
-  shareListener?.({ texts: ['reload-token'] });
+  const link = 'locall://invite/v2/launch-token';
+  const shared = 'locall://invite/share/reload-token';
+  shareListener?.({ texts: [`private-note ${shared}`] });
   const { initializeNativeCapabilities } = await import('../src/native?reload');
   await initializeNativeCapabilities();
   const pending = await host().getPendingInvitations!();
-  expect(pending).toContain('reload-token');
-  expect(pending).not.toContain('launch-token');
-  appListeners.get('appUrlOpen')!({ url: 'locall://invite?invitation=launch-token' });
-  expect(await host().getPendingInvitations!()).toContain('launch-token');
-  await host().acknowledgeInvitation!('launch-token');
+  expect(pending).toContain(shared);
+  expect(pending).not.toContain(link);
+  appListeners.get('appUrlOpen')!({ url: link });
+  expect(await host().getPendingInvitations!()).toContain(link);
+  await host().acknowledgeInvitation!(link);
 });
 
 

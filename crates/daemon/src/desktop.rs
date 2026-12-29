@@ -1,6 +1,6 @@
 //! The native tray is another view of the running node.
 
-use std::{cmp::Reverse, time::Duration};
+use std::{cmp::Reverse, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use arboard::Clipboard;
@@ -18,7 +18,7 @@ use crate::Cli;
 
 struct Controls {
     node: Node,
-    url: String,
+    data_dir: PathBuf,
     stop: CancellationToken,
 }
 
@@ -91,10 +91,10 @@ fn start_backend(
     stop: CancellationToken,
 ) -> JoinHandle<Result<()>> {
     let ready = events.clone();
-    let backend = runtime.spawn(super::execute(cli, stop, move |node, url, stop| {
+    let backend = runtime.spawn(super::execute(cli, stop, move |node, data_dir, stop| {
         ready.send(Event::Ready(Controls {
             node: node.clone(),
-            url: url.into(),
+            data_dir: data_dir.into(),
             stop: stop.clone(),
         }));
         Ok(())
@@ -150,7 +150,7 @@ impl Session {
                     && let Err(error) = tray.copy(address)
                 {
                     tracing::warn!(%error, "could not copy the entry address");
-                    open_url(&self.runtime, tray.controls.url.clone());
+                    crate::launcher::open_running(&self.runtime, tray.controls.data_dir.clone());
                 }
             }
             Event::Menu(event) => {
@@ -411,7 +411,7 @@ impl Tray {
 
     fn activate(&self, event: MenuEvent, runtime: &runtime::Handle, events: &Events) {
         match event.id().as_ref() {
-            "open" => open_url(runtime, self.controls.url.clone()),
+            "open" => crate::launcher::open_running(runtime, self.controls.data_dir.clone()),
             "forwarding" => {
                 let enabled = match self.state {
                     RuntimeState::Running | RuntimeState::Waiting => false,

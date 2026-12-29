@@ -9,6 +9,7 @@
   <a href="https://locall.eztools.fun/en/">Website</a> ·
   <a href="#install">Download</a> ·
   <a href="docs/guide.md">Guide</a> ·
+  <a href="SECURITY.md">Security &amp; privacy</a> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
@@ -17,7 +18,7 @@ Browse your home photo library on the go, SSH into your workstation, or share a 
 ![A laptop sharing a site on port 8080 and a phone opening it at http://127.0.0.1:8080 through Locall](docs/images/locall-en.png)
 
 - **Choose who gets access.** Share a link or pair your devices. Set a time limit, cap the number of devices, and revoke access individually.
-- **Keep your VPN connected.** Locall connects directly when possible and uses a relay when needed. Both paths are end-to-end encrypted. No account or server setup required.
+- **Keep your VPN connected.** Locall encrypts traffic between devices, whether the connection is direct or relayed. No account or server setup required.
 
 ## Install
 
@@ -54,13 +55,14 @@ locall service add http://localhost:8080 --name Preview
 locall service share Preview --link --qr
 ```
 
-Scan the QR code on your phone, or run `locall share accept LINK` on another computer. See the [CLI guide](docs/cli.md) for more options.
+Scan the QR code on your phone, or run `locall pair` on another computer and choose **Paste an invitation or service link**. See the [CLI guide](docs/cli.md) for more options.
 
 </details>
 
 ## More ways to use Locall
 
 - [Pair devices you use regularly](docs/guide.md#pair-devices-you-use-regularly) to share more services without sending a link each time.
+- [Check who gets access](SECURITY.md#who-gets-access) and [try revoking it](SECURITY.md#check-access-yourself).
 - [Share a program or use a template](docs/guide.md#choose-what-to-share) to follow a changing port or connect Moonlight to Sunshine.
 - [Check a slow connection](docs/guide.md#change-the-connection-only-if-needed) to see latency and loss, test throughput, or try another path.
 - [Host your own discovery and relay](cloudflare/README.md) on Cloudflare, alongside the public infrastructure or on its own.

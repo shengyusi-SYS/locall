@@ -2,9 +2,9 @@
 
 [Locall](../README.zh-CN.md) · [UDP 适配](udp-adapters.md) · [移动端构建](../mobile/README.zh-CN.md)
 
-**查找约定** · [服务行为](spec.md) · [网络行为](connectivity.md) · [OpenAPI](../web/src/api/openapi.json)
+**查找约定** · [服务行为](spec.md) · [网络行为](connectivity.md) · [安全复测](security-checks.md) · [OpenAPI](../web/src/api/openapi.json)
 
-维护文档时，面向用户的 README、使用指南、CLI 和安装部署说明提供英文和简体中文，中文文件使用 `.zh-CN.md` 后缀。开发细节、规格、设计和规划只维护中文，直接用主题命名。
+维护文档时，面向用户的 README、安全与隐私、使用指南、CLI 和安装部署说明提供英文和简体中文，中文文件使用 `.zh-CN.md` 后缀。开发细节、规格、设计和规划只维护中文，直接用主题命名。
 
 ## 从源码运行
 
@@ -28,11 +28,13 @@ bun run dev
 | macOS | `~/Library/Application Support/fun.eztools.locall` |
 | Windows | `%LOCALAPPDATA%\eztools\locall\data` |
 
-`bun run locall print-data-dir` 显示实际目录。`identity.key`、`local-management.token` 和 `management.url` 都需要保密，最后一个文件包含登录凭据。
+`bun run locall print-data-dir` 显示实际目录。`identity.key` 是设备身份，`local-management.token` 只供本机客户端使用，随宿主进程重启轮换。`management.url` 只记录地址。
+
+自动识别的管理页跟随当前安装位置。若 0.2.0 曾通过 `--web-dir` 自定义页面，升级时用 `locall run --web-dir <目录>` 再指定一次。独立配置文件中的 `web_dir` 仍然有效。
 
 ### 单独调试
 
-- 用 `bun run dev web` 连接正在运行的节点。[Vite](../web/vite.config.ts) 默认把 `/api` 代理到 `http://127.0.0.1:13131`。设置 `LOCALL_API_URL` 可切换后端，设置 `LOCALL_LOCAL_TOKEN_FILE` 指向本机节点的令牌文件可自动登录。此时保持开发服务器只监听回环地址。
+- 用 `bun run dev web` 连接正在运行的节点。[Vite](../web/vite.config.ts) 默认把 `/api` 代理到 `http://127.0.0.1:13131`。设置 `LOCALL_API_URL` 可切换后端。将 `LOCALL_LOCAL_TOKEN_FILE` 指向本机令牌文件可自动登录。此时 Vite 只监听 `127.0.0.1`，后端使用回环 IP，Vite 在服务端换取一次性启动票。不要转发启用自动登录的开发服务器。
 - 用 `bun run locall run --listen 127.0.0.1:14141` 单独启动节点。监听地址依次取显式命令行参数、`--config` 配置、已保存设置和默认值。
 - 适配应用时可以从 [UDP 示例](udp-adapters.md)开始，构建和报文测试都无需先配对设备。
 

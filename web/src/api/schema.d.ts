@@ -789,6 +789,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/session/launch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Only the process host can mint a ticket. Neither a browser session nor a
+         *     previous ticket is sufficient. Tickets expire in memory on restart.
+         */
+        post: operations["launch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/session/local": {
         parameters: {
             query?: never;
@@ -1310,6 +1330,9 @@ export interface components {
         };
         /** @enum {string} */
         LanDiscoveryStatus: "active" | "disabled" | "unavailable";
+        LaunchTicket: {
+            ticket: string;
+        };
         /** @enum {string} */
         LinkChange: "path" | "status";
         LinkCheck: {
@@ -3956,6 +3979,37 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    launch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LocalSessionRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LaunchTicket"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoreError"];
+                };
             };
         };
     };

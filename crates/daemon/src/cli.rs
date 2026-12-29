@@ -267,14 +267,14 @@ pub(crate) async fn execute(
     {
         bail!(CoreError::invalid(tr!("error.missingArgs", help = help)));
     }
-    let control = Control::connect(data_dir, options).await?;
-    let result = execute_command(&control, command, options.json).await;
-    control.logout().await;
-    result
+    Control::with_session(data_dir, options, async |control| {
+        execute_command(control, command, options.json).await
+    })
+    .await
 }
 
 async fn execute_command(
-    control: &Control,
+    control: &mut Control,
     command: ManageCommand,
     json_output: bool,
 ) -> Result<()> {
@@ -392,15 +392,7 @@ async fn execute_command(
         }
         ManageCommand::Password { password_stdin } => {
             let new = crate::read_password(password_stdin)?;
-            let result = control
-                .send(
-                    Method::PUT,
-                    &["password"],
-                    &json!({
-                        "current_password": control.remote_password(), "new_password": new,
-                    }),
-                )
-                .await?;
+            let result = control.change_password(new).await?;
             show(result, json_output, &[], tr!("auth.updated"))
         }
     }

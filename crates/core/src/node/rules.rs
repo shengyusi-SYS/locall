@@ -1,5 +1,5 @@
 //! Resolve one service rule and determine which grants and live flows survive a change.
-use super::{adapters::package, programs, valid_name};
+use super::{adapters::package, programs, valid_name, web_links};
 use crate::{CoreError, Protocol, Result, model::*};
 use sqlx::SqlitePool;
 use std::collections::{BTreeSet, HashSet};
@@ -19,11 +19,7 @@ impl ProgramWeb {
         }) = rule
             && !url.trim().is_empty()
         {
-            let parsed = url::Url::parse(url.trim())
-                .map_err(|_| CoreError::invalid("Enter a valid local URL"))?;
-            let port = parsed
-                .port_or_known_default()
-                .ok_or_else(|| CoreError::invalid("The URL must include a valid port"))?;
+            let port = web_links::program_port(url.trim())?;
             let targets = programs::observed_program_targets(program).await?;
             let mut matching = targets
                 .iter()
@@ -37,12 +33,10 @@ impl ProgramWeb {
                         "The URL must use a port that the selected program is listening on",
                     )
                 })?;
-            let url =
-                validate_web_url(Some(url.clone()), target)?.ok_or_else(CoreError::internal)?;
             Some(Self {
                 targets,
                 target: target.to_string(),
-                url,
+                url: url.trim().to_owned(),
             })
         } else {
             None
@@ -205,42 +199,13 @@ impl Service {
     }
 }
 
-fn validate_web_url(value: Option<String>, target: std::net::SocketAddr) -> Result<Option<String>> {
-    let Some(value) = value else { return Ok(None) };
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let url = url::Url::parse(value)
-        .map_err(|_| CoreError::invalid("Enter a valid HTTP or HTTPS URL"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(CoreError::invalid("Use an HTTP or HTTPS URL"));
-    }
-    let loopback = match url.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    if !loopback || url.port_or_known_default() != Some(target.port()) {
-        return Err(CoreError::invalid(
-            "The URL must point to this device and match the service port",
-        ));
-    }
-    Ok(Some(value.to_owned()))
-}
-
 fn normal_endpoint(
     input: EndpointInput,
     fallback_id: &str,
     previous: Option<&ServiceEndpoint>,
 ) -> Result<ServiceEndpoint> {
     let target = loopback_address(&input.target)?;
-    if input.protocol == Protocol::Udp
-        && input.web_url.as_ref().is_some_and(|s| !s.trim().is_empty())
-    {
-        return Err(CoreError::invalid("UDP ports do not support web links"));
-    }
+    let web_url = web_links::for_target(input.web_url.as_deref(), input.protocol, target.port())?;
     Ok(ServiceEndpoint {
         protocol: input.protocol,
         channel: None,
@@ -250,7 +215,7 @@ fn normal_endpoint(
             .filter(|name| !name.trim().is_empty())
             .map(valid_name)
             .transpose()?,
-        web_url: validate_web_url(input.web_url, target)?,
+        web_url,
         target: target.to_string(),
         state: EndpointState::Ready,
     })

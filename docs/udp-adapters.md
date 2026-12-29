@@ -115,7 +115,7 @@ locall service add --adapter supercollider --name Studio
 locall service share Studio
 ```
 
-预览显示解析后的包和摘要。安装时才做完整校验，包括加载模块。管理页也可在 **设置 → 适配包** 导入 JSON 文件或 HTTPS 链接。序列化后的包应控制在 1 MiB 以内。非交互安装含脚本的包需加 `--yes`。
+预览显示解析后的包和摘要。安装时会加载模块，执行顶层代码。管理页可在 **设置 → 应用适配** 导入 JSON 文件或 HTTPS 链接。CLI 分别从网址预览、安装时会下载两次。需要核对内容时，先下载到本地，再预览和安装同一文件。序列化后的包应控制在 1 MiB 以内。非交互安装含脚本的包需加 `--yes`。
 
 在使用方的管理页接入 **Studio**，或将 `Workstation` 换成提供设备的名称后执行 `locall entry use Workstation Studio`。用 `locall entry list` 查看本地 IP 和端口。
 
@@ -144,14 +144,14 @@ socket.send(Buffer.from('2f737461747573002c000000', 'hex'), Number(port), host);
 
 ### 批准使用方脚本
 
-示例只含提供方脚本。若包中含使用方脚本，在使用设备上查看待执行的源码。把 `Workstation` 换成提供设备名称。交互式命令只显示缩略标识。审阅后将 `DIGEST` 设为 `adapter.digest` 中的**完整适配包摘要**，再执行批准命令。
+示例只含提供方脚本。若包中含使用方脚本，把 `Workstation` 换成提供设备名称，在使用设备上执行第一条命令。审阅返回的 `source` 后，将同一份输出里的 `approval` 值赋给 `APPROVAL`，再执行第二条命令。
 
 ```sh
 locall entry use Workstation Studio --review-script
-locall entry use Workstation Studio --approve-script "$DIGEST"
+locall entry use Workstation Studio --approve-script "$APPROVAL"
 ```
 
-批准范围是该提供设备和这个包版本。目录只携带使用方脚本的 BLAKE3 哈希（`client_digest`），使用方按需获取源码并校验哈希。提供方脚本留在提供方。若附带服务的邀请已完成配对、正在等待批准，可对 `locall pair confirm <pairing-id>` 使用相同选项。
+批准适用于同一提供设备上使用该包版本的所有服务。CLI 绑定提供设备、整包摘要和已审阅脚本摘要（`client_digest`）。任一项变化都需重新审阅。使用方按需获取源码并校验 BLAKE3 摘要。服务目录只提供使用方脚本，导出整包则包含两侧脚本。
 
 ### 服务换版
 
@@ -165,7 +165,7 @@ locall adapter export "$NEW_DIGEST" -o studio.json
 locall adapter remove "$OLD_DIGEST"
 ```
 
-仅修改基准端口会保留共享，使用方的入口组跟随新端口。更换应用 ID 或已有通道的协议会使授权失效。适配包换版会重建 UDP 会话。需要确认的更新在非交互执行时加 `--yes`。旧版本没有服务引用后才可移除。
+仅修改基准端口会保留共享，使用方的入口组跟随新端口。同一应用新增通道时，原授权和有效分享链接也可能涵盖新增端口，更新前请检查共享名单。更换应用 ID 或已有通道的协议会使授权失效。适配包换版会重建 UDP 会话。需要确认的更新在非交互执行时加 `--yes`。旧版本没有服务引用后才可移除。
 
 ## 排查接入问题
 

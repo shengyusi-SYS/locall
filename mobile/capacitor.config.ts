@@ -5,10 +5,10 @@ const config: CapacitorConfig = {
   appId: 'fun.eztools.locall',
   appName: 'Locall',
   webDir: '../web/dist',
+  // Bridge calls can contain local login credentials and unclaimed invitations.
+  loggingBehavior: 'none',
   android: { allowMixedContent: false },
   ios: {
-    // NodeHost responses contain a local login token and unclaimed invitations.
-    loggingBehavior: 'none',
     includePlugins: Object.keys(dependencies).filter(name => name !== '@capgo/capacitor-share-target'),
   },
   plugins: {

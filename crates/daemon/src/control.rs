@@ -6,10 +6,12 @@ use std::{
     time::Duration,
 };
 
+use crate::{host, host_config};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use locall_core::CoreError;
-use reqwest::{Certificate, Client, Method, Response};
+use locall_manage::SESSION_HEADER;
+use reqwest::{Certificate, Client, Method, RequestBuilder, Response, header::HeaderValue};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::{Host, Url};
@@ -21,7 +23,7 @@ pub(crate) struct Options {
     pub json: bool,
     #[arg(help = tr!("help.url"))]
     #[arg(long, global = true, help_heading = tr!("help.common"))]
-    pub url: Option<Url>,
+    pub url: Option<String>,
     #[arg(long, global = true, hide = true)]
     ca_cert: Option<PathBuf>,
     #[arg(long, global = true, requires = "url", hide = true)]
@@ -32,63 +34,113 @@ pub(crate) struct Control {
     origin: Url,
     client: Client,
     remote_password: Option<String>,
+    proof: Option<HeaderValue>,
 }
 
 impl Control {
-    pub async fn connect(data_dir: &Path, options: &Options) -> Result<Self> {
+    pub async fn with_session<T>(
+        data_dir: &Path,
+        options: &Options,
+        command: impl AsyncFnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut control = Self::connect(data_dir, options).await?;
+        let result = command(&mut control).await;
+        if control.proof.is_some() {
+            let _ = control.send(Method::DELETE, &["session"], &()).await;
+        }
+        result
+    }
+
+    async fn connect(data_dir: &Path, options: &Options) -> Result<Self> {
         if let Some(url) = &options.url {
-            if url.scheme() != "https" || url.host().is_none() {
+            let origin = host::management_origin(url)?;
+            if origin.scheme() != "https" {
                 bail!(tr!("auth.https"));
             }
-            let mut control = Self::new(url.clone(), options.ca_cert.as_deref())?;
+            let mut control = Self::new(origin, options.ca_cert.as_deref())?;
             let password = if options.login_password_stdin {
                 stdin()?.trim_end_matches(['\r', '\n']).to_owned()
             } else {
                 rpassword::prompt_password(tr!("auth.password"))?
             };
             control
-                .send(Method::POST, &["session"], &json!({ "password": password }))
+                .update_session(Method::POST, &["session"], &json!({ "password": password }))
                 .await?;
             control.remote_password = Some(password);
             return Ok(control);
         }
-        if !crate::launcher::running(data_dir)? {
+        if !host::running(data_dir)? {
             bail!(tr!("start.notRunning"));
         }
-        let address = std::fs::read_to_string(data_dir.join("management.url"))
-            .context(tr!("start.starting"))?;
-        let origin = Url::parse(address.trim()).context(tr!("auth.readAddress"))?;
-        let loopback = match origin.host() {
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        if !loopback {
-            bail!(tr!("auth.remote"));
-        }
-        let saved_tls = if origin.scheme() == "https" && options.ca_cert.is_none() {
-            let bytes = std::fs::read(data_dir.join("host-config.json"))?;
-            serde_json::from_slice::<locall_manage::ManageConfig>(&bytes)?.tls_certificate
-        } else {
-            None
-        };
-        let control = Self::new(origin, options.ca_cert.as_deref().or(saved_tls.as_deref()))?;
-        let token = std::fs::read_to_string(data_dir.join("local-management.token"))
-            .context(tr!("auth.credentials"))?;
+        let origin = host::address(data_dir)?;
+        let (mut control, token) = Self::local(data_dir, origin, options.ca_cert.as_deref())?
+            .context(tr!("auth.remote"))?;
         control
-            .send(
+            .update_session(
                 Method::POST,
                 &["session", "local"],
-                &json!({ "token": token.trim() }),
+                &json!({ "token": token }),
             )
             .await?;
         Ok(control)
     }
 
-    fn new(mut origin: Url, cert: Option<&Path>) -> Result<Self> {
-        origin.set_path("/");
-        origin.set_query(None);
-        origin.set_fragment(None);
+    fn local(
+        data_dir: &Path,
+        origin: Url,
+        ca_cert: Option<&Path>,
+    ) -> Result<Option<(Self, String)>> {
+        if !is_loopback(&origin) {
+            return Ok(None);
+        }
+        let saved_tls = if origin.scheme() == "https" && ca_cert.is_none() {
+            host_config::saved_certificate(data_dir)?
+        } else {
+            None
+        };
+        let control = Self::new(origin, ca_cert.or(saved_tls.as_deref()))?;
+        Ok(Some((control, host::token(data_dir)?)))
+    }
+
+    pub async fn launch_ticket(data_dir: &Path, origin: &Url) -> Result<Option<String>> {
+        let Some((control, token)) = Self::local(data_dir, origin.clone(), None)? else {
+            return Ok(None);
+        };
+        let result = control
+            .send(
+                Method::POST,
+                &["session", "launch"],
+                &json!({ "token": token }),
+            )
+            .await?;
+        Ok(Some(
+            result["ticket"]
+                .as_str()
+                .context(tr!("start.entry"))?
+                .to_owned(),
+        ))
+    }
+
+    async fn update_session(
+        &mut self,
+        method: Method,
+        path: &[&str],
+        body: &impl Serialize,
+    ) -> Result<Value> {
+        let response = Self::execute(self.request(method, path, &[]).json(body)).await?;
+        let proof = response.headers().get(SESSION_HEADER).cloned();
+        let status: Value = response.json().await?;
+        self.proof = if status["authenticated"] == true {
+            let mut proof = proof.context(tr!("auth.credentials"))?;
+            proof.set_sensitive(true);
+            Some(proof)
+        } else {
+            None
+        };
+        Ok(status)
+    }
+
+    fn new(origin: Url, cert: Option<&Path>) -> Result<Self> {
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -102,6 +154,7 @@ impl Control {
             origin,
             client: builder.build()?,
             remote_password: None,
+            proof: None,
         })
     }
 
@@ -114,8 +167,13 @@ impl Control {
         self.origin.host_str()
     }
 
-    pub fn remote_password(&self) -> &str {
-        self.remote_password.as_deref().unwrap_or_default()
+    pub async fn change_password(&mut self, password: String) -> Result<Value> {
+        let change = json!({
+            "current_password": self.remote_password.as_deref().unwrap_or_default(),
+            "new_password": password,
+        });
+        self.update_session(Method::PUT, &["password"], &change)
+            .await
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T> {
@@ -127,13 +185,8 @@ impl Control {
         path: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T> {
-        let response = self
-            .client
-            .get(self.endpoint(path, query))
-            .send()
-            .await
-            .context(tr!("auth.unreachable"))?;
-        Ok(Self::check(response).await?.json().await?)
+        let response = Self::execute(self.request(Method::GET, path, query)).await?;
+        Ok(response.json().await?)
     }
 
     pub async fn send(
@@ -152,10 +205,7 @@ impl Control {
         query: &[(&str, &str)],
         body: &impl Serialize,
     ) -> Result<Value> {
-        let mut request = self
-            .client
-            .request(method.clone(), self.endpoint(path, query))
-            .header("X-Locall-Request", "1");
+        let mut request = self.request(method.clone(), path, query);
         if matches!(path, ["links", "paths", _]) {
             request =
                 request.timeout(locall_core::transport::TCP_PATH_TIMEOUT + Duration::from_secs(5));
@@ -163,7 +213,7 @@ impl Control {
         if method != Method::DELETE {
             request = request.json(body);
         }
-        let response = Self::check(request.send().await.context(tr!("auth.unreachable"))?).await?;
+        let response = Self::execute(request).await?;
         Ok(if response.status() == reqwest::StatusCode::NO_CONTENT {
             Value::Null
         } else {
@@ -171,8 +221,22 @@ impl Control {
         })
     }
 
-    pub async fn logout(&self) {
-        let _ = self.send(Method::DELETE, &["session"], &()).await;
+    pub async fn stop_host(&mut self) -> Result<()> {
+        self.send(Method::POST, &["host", "stop"], &()).await?;
+        // Shutdown closes the listener. There is no further logout request.
+        self.proof = None;
+        Ok(())
+    }
+
+    fn request(&self, method: Method, path: &[&str], query: &[(&str, &str)]) -> RequestBuilder {
+        let mut request = self
+            .client
+            .request(method, self.endpoint(path, query))
+            .header("X-Locall-Request", "1");
+        if let Some(proof) = &self.proof {
+            request = request.header(SESSION_HEADER, proof);
+        }
+        request
     }
 
     fn endpoint(&self, path: &[&str], query: &[(&str, &str)]) -> Url {
@@ -188,7 +252,8 @@ impl Control {
         url
     }
 
-    async fn check(response: Response) -> Result<Response> {
+    async fn execute(request: RequestBuilder) -> Result<Response> {
+        let response = request.send().await.context(tr!("auth.unreachable"))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -197,6 +262,14 @@ impl Control {
             return Err(error.into());
         }
         bail!(tr!("auth.failed", status = status))
+    }
+}
+
+fn is_loopback(origin: &Url) -> bool {
+    match origin.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
     }
 }
 

@@ -115,8 +115,11 @@ impl UpdateSettings {
                 .map_err(|_| CoreError::invalid("Invalid dashboard listen address"))?;
             settings.management_listen = listen;
         }
-        let validate_relays =
-            self.relay_urls.is_some() || self.infrastructure_mode.as_deref() == Some("hybrid");
+        let validate_relays = self.relay_urls.is_some()
+            || matches!(
+                self.infrastructure_mode.as_deref(),
+                Some("hybrid" | "private")
+            );
         if let Some(mode) = self.infrastructure_mode {
             if !matches!(mode.as_str(), "default" | "hybrid" | "private") {
                 return Err(CoreError::invalid(
@@ -129,7 +132,7 @@ impl UpdateSettings {
             settings.relay_urls = urls;
         }
         if validate_relays {
-            // Switching modes can publish a previously private relay URL.
+            // A mode change can activate relay URLs saved by an older version.
             settings.configured_relays()?;
         }
         if let Some(urls) = self.discovery_urls {
@@ -178,25 +181,36 @@ impl UpdateSettings {
 
 impl Settings {
     pub(crate) fn configured_relays(&self) -> Result<Vec<iroh::RelayUrl>> {
-        self.relay_urls.iter().map(|value| {
-            let url = parse_relay_url(value)?;
-            // Pkarr publishes the complete URL, including any user info or query.
-            if self.infrastructure_mode == "hybrid" && has_credentials_or_parameters(&url) {
-                return Err(CoreError::invalid(
-                    "Hybrid mode publishes relay URLs. Remove credentials, queries and fragments",
-                ));
-            }
-            Ok(url)
-        }).collect()
+        self.relay_urls
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                parse_relay_url(value).map_err(|error| {
+                    CoreError::invalid(format!("{}: #{}", error.message, index + 1))
+                })
+            })
+            .collect()
     }
 }
 
 pub(crate) fn parse_relay_url(value: &str) -> Result<iroh::RelayUrl> {
-    value
-        .parse::<iroh::RelayUrl>()
-        .ok()
-        .filter(|url| url.signature_canonical().is_some() && url.port() != Some(0))
-        .ok_or_else(|| CoreError::invalid("Invalid relay URL"))
+    let invalid = || CoreError::invalid("Invalid relay URL");
+    let mut url = url::Url::parse(value).map_err(|_| invalid())?;
+    // Discovery and invitations can carry the whole relay URL, even in private mode.
+    if has_credentials_or_parameters(&url) {
+        return Err(CoreError::invalid(
+            "Remove credentials, queries and fragments from relay URL",
+        ));
+    }
+    // RelayUrl logs the complete address when adding a trailing slash.
+    if !url.path().ends_with('/') {
+        url.path_segments_mut().map_err(|_| invalid())?.push("");
+    }
+    let url = iroh::RelayUrl::from(url);
+    if url.signature_canonical().is_none() || url.port() == Some(0) {
+        return Err(invalid());
+    }
+    Ok(url)
 }
 
 pub(crate) fn has_credentials_or_parameters(url: &url::Url) -> bool {
@@ -280,6 +294,54 @@ impl UpdateTcp {
         }
         Ok(tcp)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_relay_blocks_forwarding_but_can_be_corrected() {
+    use crate::{NodeConfig, RuntimeState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::open(NodeConfig::new(directory.path())).await.unwrap();
+    let mut legacy = node.settings().await.unwrap();
+    legacy.infrastructure_mode = "private".into();
+    legacy.relay_urls = vec!["https://relay.example/path?token=private".into()];
+    let edit = UpdateSettings {
+        relay_urls: Some(legacy.relay_urls.clone()),
+        infrastructure_mode: Some(legacy.infrastructure_mode.clone()),
+        ..Default::default()
+    };
+    assert!(node.update_settings(edit).await.is_err());
+    // Simulate an upgrade from a version that accepted this setting.
+    node.execute(move |state| Box::pin(async move { save(&state.pool, &legacy).await }))
+        .await
+        .unwrap();
+    let error = node.reconcile_runtime().await.unwrap_err();
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert_eq!(node.snapshot().await.unwrap().runtime, RuntimeState::Failed);
+    node.set_keep_running(false).await.unwrap();
+    let saved = node.settings().await.unwrap();
+    assert_eq!(saved.infrastructure_mode, "private");
+    for mode in ["hybrid", "private"] {
+        assert!(
+            node.update_settings(UpdateSettings {
+                infrastructure_mode: Some(mode.into()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(node.settings().await.unwrap(), saved);
+    }
+    let corrected = node
+        .update_settings(UpdateSettings {
+            relay_urls: Some(vec!["https://relay.example/path".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(corrected.infrastructure_mode, "private");
+    assert_eq!(corrected.configured_relays().unwrap()[0].path(), "/path/");
 }
 
 #[cfg(test)]
